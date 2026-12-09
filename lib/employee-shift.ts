@@ -11,6 +11,7 @@ type Db = Prisma.TransactionClient | typeof prisma;
 
 export type ShiftAssignmentRow = {
   employee_id: number;
+  pattern_id: number;
   start_date: Date;
   end_date: Date | null;
   cycle_days: number;
@@ -29,7 +30,7 @@ export async function loadShiftAssignments(
   const byEmployee = new Map<number, ShiftAssignmentRow[]>();
   if (employeeIds.length === 0) return byEmployee;
   const rows = await db.$queryRaw<ShiftAssignmentRow[]>`
-    SELECT es.employee_id, es.start_date, es.end_date, sp.cycle_days, sp.schedule, sp.half_day_split_minutes
+    SELECT es.employee_id, es.pattern_id, es.start_date, es.end_date, sp.cycle_days, sp.schedule, sp.half_day_split_minutes
     FROM hr.employee_shifts es
     JOIN hr.shift_patterns sp ON sp.id = es.pattern_id
     WHERE es.employee_id = ANY(${employeeIds}::int[])

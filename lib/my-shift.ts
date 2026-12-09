@@ -2,11 +2,13 @@
 // 적용일 규칙은 decideShiftEffectiveDate 한 곳에만 둔다. 적용일은 항상 서버가 정한다(클라이언트·챗 값 받지 않음).
 // 오늘의 시작 시각은 근태 판정과 같은 값: 현재 시프트는 lib/attendance-correction loadShiftTimes,
 // 새 패턴은 resolveShiftPoint(오늘 시작 가정) + isWorkPoint + 연구미팅 대체(researchMeetingTimesOn, loadShiftTimes 와 공용).
+// 배정 정리는 planMyShiftChange(순수 함수) — changeMyShift 가 트랜잭션 안에서 적용하고 결과를 다시 확인한다.
 import { prisma } from "@/lib/prisma";
 import { kstHHMM, kstTodayYmd } from "@/lib/kst-date";
 import { isWorkPoint, resolveShiftPoint } from "@/lib/shift-schedule";
 import { loadShiftTimes, researchMeetingTimesOn } from "@/lib/attendance-correction";
 import { getHolidaySet } from "@/lib/annual-leave";
+import { assignmentOn, loadShiftAssignments } from "@/lib/employee-shift";
 import {
   loadResearchMeetingPolicy,
   nextResearchMeetingDay,
@@ -208,16 +210,93 @@ export async function loadMyShiftState(db: Db, employeeId: number) {
   };
 }
 
+// ── 배정 정리 계획 (순수 함수) ────────────────────────────────
+// 지켜야 할 결과: 적용일 E 에 판정이 읽는 배정(그 날을 덮는 배정 중 start_date 가 가장 늦은 것 — lib/employee-shift)이
+// 새 패턴이고, 종료일 없는 배정은 새 패턴 하나. E 이전 날짜의 배정은 바뀌지 않는다.
+export interface MyShiftRow {
+  id: number;
+  patternId: number;
+  startDate: Date; // UTC 자정
+  endDate: Date | null;
+}
+
+export interface MyShiftPlan {
+  updates: { id: number; data: { patternId?: number; startDate?: Date; endDate?: Date } }[];
+  deletes: number[];
+  creates: { patternId: number; startDate: Date; endDate: null }[];
+}
+
+/** 종료일 없는 배정 중 start_date 가 가장 늦은 것 */
+export function openShiftRow<T extends MyShiftRow>(rows: T[]): T | null {
+  let open: T | null = null;
+  for (const r of rows) {
+    if (r.endDate == null && (!open || r.startDate.getTime() > open.startDate.getTime())) open = r;
+  }
+  return open;
+}
+
+export function planMyShiftChange(rows: MyShiftRow[], effectiveYmd: string, patternId: number): MyShiftPlan {
+  const E = new Date(`${effectiveYmd}T00:00:00.000Z`);
+  const dayBeforeE = new Date(`${addDaysYmd(effectiveYmd, -1)}T00:00:00.000Z`);
+  const plan: MyShiftPlan = { updates: [], deletes: [], creates: [] };
+  const open = openShiftRow(rows);
+
+  if (!open) {
+    // 활성 시프트 없음 → 새 레코드 생성
+    plan.creates.push({ patternId, startDate: E, endDate: null });
+    return plan;
+  }
+
+  const openStart = open.startDate.getTime();
+  if (openStart < E.getTime()) {
+    // 기존 시프트를 적용일 전날까지로 마감하고 새 레코드 생성
+    plan.updates.push({ id: open.id, data: { endDate: dayBeforeE } });
+    plan.creates.push({ patternId, startDate: E, endDate: null });
+    return plan;
+  }
+
+  if (openStart === E.getTime()) {
+    // start_date == E → patternId만 교체
+    plan.updates.push({ id: open.id, data: { patternId } });
+    return plan;
+  }
+
+  // start_date > E (앞서 내일부터로 바꿔 둔 배정 등) → open 을 E 로 당기고 패턴 교체.
+  // E ~ (원래 open 시작일 - 1) 안에서 끝나는 다른 배정은 E 전날까지로 마감하거나(E 전 시작) 지운다(E 이후 시작).
+  // 이 구간 밖의 배정(관리자가 넣은 기간 한정 배정 등)은 건드리지 않는다.
+  plan.updates.push({ id: open.id, data: { startDate: E, patternId } });
+  for (const r of rows) {
+    if (r.id === open.id || r.endDate == null) continue;
+    const end = r.endDate.getTime();
+    if (end < E.getTime() || end >= openStart) continue;
+    if (r.startDate.getTime() < E.getTime()) {
+      plan.updates.push({ id: r.id, data: { endDate: dayBeforeE } });
+    } else {
+      plan.deletes.push(r.id);
+    }
+  }
+  return plan;
+}
+
+export const MY_SHIFT_CONFLICT_MSG =
+  "관리자가 지정한 기간 배정이 있어 본인 변경을 적용할 수 없습니다. 관리자에게 문의하세요.";
+
+class MyShiftConflict extends Error {}
+
 export type ChangeMyShiftResult =
   | {
       ok: true;
       patternName: string;
       effectiveDate: string;
       effectiveReason: ShiftEffectiveReason;
+      /** 현재 시프트의 오늘 판정용 시작 시각 (휴무·미배정이면 null) */
+      currentTodayStartHHMM: string | null;
+      /** 새 시프트를 오늘부터 적용한다고 할 때 오늘 판정용 시작 시각 (휴무면 null) */
+      newTodayStartHHMM: string | null;
     }
   | { ok: false; status: number; error: string };
 
-// 본인 시프트를 활성 패턴으로 변경. 적용일은 decideShiftEffectiveDate.
+// 본인 시프트를 활성 패턴으로 변경. 적용일은 decideShiftEffectiveDate, 배정 정리는 planMyShiftChange.
 export async function changeMyShift(
   db: Db,
   employeeId: number,
@@ -231,48 +310,45 @@ export async function changeMyShift(
 
   // 2. 적용일은 서버에서 결정 (클라이언트 값 신뢰 금지)
   const ctx = await loadTodayContext(db, employeeId);
-  const decided = decideFor(ctx, newPatternStartToday(ctx, pattern));
-  const effectiveDate = new Date(`${decided.effectiveYmd}T00:00:00.000Z`);
-  const dayBefore = new Date(effectiveDate);
-  dayBefore.setUTCDate(dayBefore.getUTCDate() - 1);
+  const newTodayStartHHMM = newPatternStartToday(ctx, pattern);
+  const decided = decideFor(ctx, newTodayStartHHMM);
+  const E = decided.effectiveYmd;
 
-  // 3. employee_shifts 갱신
-  const outcome = await db.$transaction(async (tx) => {
-    const active = await tx.employeeShift.findFirst({
-      where: { employeeId, endDate: null },
-      orderBy: { startDate: "desc" },
-    });
-
-    // 이미 같은 패턴을 쓰고 있으면 변경하지 않는다
-    if (active && active.patternId === patternId) return "same" as const;
-
-    if (!active) {
-      // 활성 시프트 없음 → 새 레코드 생성
-      await tx.employeeShift.create({
-        data: { employeeId, patternId, startDate: effectiveDate, endDate: null },
+  // 3. employee_shifts 갱신 — 계획 적용 후 E 날짜 배정을 판정과 같은 규칙으로 다시 읽어 확인(아니면 롤백)
+  let outcome: "same" | "changed";
+  try {
+    outcome = await db.$transaction(async (tx) => {
+      const rows = await tx.employeeShift.findMany({
+        where: { employeeId },
+        select: { id: true, patternId: true, startDate: true, endDate: true },
       });
+
+      // 이미 같은 패턴을 쓰고 있으면 변경하지 않는다
+      const open = openShiftRow(rows);
+      if (open && open.patternId === patternId) return "same" as const;
+
+      const plan = planMyShiftChange(rows, E, patternId);
+      if (plan.deletes.length > 0) {
+        await tx.employeeShift.deleteMany({ where: { id: { in: plan.deletes }, employeeId } });
+      }
+      for (const u of plan.updates) {
+        await tx.employeeShift.update({ where: { id: u.id }, data: u.data });
+      }
+      for (const c of plan.creates) {
+        await tx.employeeShift.create({ data: { employeeId, ...c } });
+      }
+
+      const after = await loadShiftAssignments(tx, [employeeId], E, E);
+      const onE = assignmentOn(after.get(employeeId), new Date(`${E}T00:00:00.000Z`));
+      if (onE?.pattern_id !== patternId) throw new MyShiftConflict();
       return "changed" as const;
-    }
-
-    if (active.startDate < effectiveDate) {
-      // 기존 시프트를 적용일 전날까지로 마감하고 새 레코드 생성
-      await tx.employeeShift.update({
-        where: { id: active.id },
-        data: { endDate: dayBefore },
-      });
-      await tx.employeeShift.create({
-        data: { employeeId, patternId, startDate: effectiveDate, endDate: null },
-      });
-      return "changed" as const;
-    }
-
-    // start_date == effectiveDate 또는 start_date > effectiveDate → patternId만 교체
-    await tx.employeeShift.update({
-      where: { id: active.id },
-      data: { patternId },
     });
-    return "changed" as const;
-  });
+  } catch (e) {
+    if (e instanceof MyShiftConflict) {
+      return { ok: false, status: 409, error: MY_SHIFT_CONFLICT_MSG };
+    }
+    throw e;
+  }
 
   if (outcome === "same") {
     return { ok: false, status: 400, error: `이미 '${pattern.name}' 시프트를 사용 중입니다.` };
@@ -280,7 +356,9 @@ export async function changeMyShift(
   return {
     ok: true,
     patternName: pattern.name,
-    effectiveDate: decided.effectiveYmd,
+    effectiveDate: E,
     effectiveReason: decided.reason,
+    currentTodayStartHHMM: ctx.currentStartHHMM,
+    newTodayStartHHMM,
   };
 }

@@ -13,16 +13,24 @@ function fmtMdDow(ymd: string): string {
   return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${DOW[d.getUTCDay()]})`;
 }
 
-function changeMessage(patternName: string, effectiveDate: string, reason: ShiftEffectiveReason): string {
+// 웹 배너(components/MyShiftModal effectiveBanner)와 같은 정보 — 사유·시작 시각·적용일
+function changeMessage(
+  patternName: string,
+  effectiveDate: string,
+  reason: ShiftEffectiveReason,
+  currentStart: string | null,
+  newStart: string | null
+): string {
+  const at = (hhmm: string | null) => (hhmm ? `(${hhmm})` : "");
   const head = `'${patternName}' 시프트로 변경되었습니다.`;
   const when = fmtMdDow(effectiveDate);
   switch (reason) {
     case "attended":
       return `${head} 오늘 이미 출근해서 ${when}부터 적용됩니다.`;
     case "current_shift_started":
-      return `${head} 오늘 시프트 시작 시각이 지나 ${when}부터 적용됩니다.`;
+      return `${head} 오늘 시프트 시작 시각${at(currentStart)}이 지나 ${when}부터 적용됩니다.`;
     case "new_shift_started":
-      return `${head} 선택한 시프트의 오늘 시작 시각이 이미 지나 ${when}부터 적용됩니다.`;
+      return `${head} 선택한 시프트의 오늘 시작 시각${at(newStart)}이 이미 지나 ${when}부터 적용됩니다.`;
     default: {
       const d = new Date(`${effectiveDate}T00:00:00.000Z`);
       return `${head} 오늘(${d.getUTCMonth() + 1}/${d.getUTCDate()} ${DOW[d.getUTCDay()]})부터 적용됩니다.`;
@@ -76,6 +84,12 @@ export async function POST(request: Request) {
     patternName: result.patternName,
     effectiveDate: result.effectiveDate,
     effectiveReason: result.effectiveReason,
-    message: changeMessage(result.patternName, result.effectiveDate, result.effectiveReason),
+    message: changeMessage(
+      result.patternName,
+      result.effectiveDate,
+      result.effectiveReason,
+      result.currentTodayStartHHMM,
+      result.newTodayStartHHMM
+    ),
   });
 }
