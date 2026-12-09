@@ -1,43 +1,14 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireSession } from "@/lib/auth-helpers";
-import { kstTodayYmd } from "@/lib/kst-date";
-import {
-  loadResearchMeetingPolicy,
-  nextResearchMeetingDay,
-} from "@/lib/researchMeeting";
+import { changeMyShift, loadMyShiftState } from "@/lib/my-shift";
 
 // 로그인한 직원 본인이 자기 시프트를 (관리자가 만든 활성 패턴 중에서) 선택/변경하는 API.
 // 관리자 라우트(app/api/shifts, app/api/employee-shifts)와 분리되어 있으며 본인 것만 다룬다.
 // body로 employeeId를 받지 않고 세션에서만 확정한다.
+// 조회·변경·적용일 규칙은 lib/my-shift (챗 POST /api/internal/change-my-shift 와 공용).
 
-// @db.Date는 UTC 자정 Date로 오간다. 날짜 덧셈/뺄셈은 UTC 메서드로 일관되게.
-function fmtDate(d: Date): string {
-  return d.toISOString().split("T")[0];
-}
-
-function addDaysUTC(d: Date, days: number): Date {
-  const r = new Date(d);
-  r.setUTCDate(r.getUTCDate() + days);
-  return r;
-}
-
-// 오늘 출근(check_in) 여부. attendedToday면 적용일은 내일, 아니면 오늘.
-async function computeEffectiveDate(
-  db: typeof prisma,
-  employeeId: number,
-  today: Date
-): Promise<{ attendedToday: boolean; effectiveDate: Date }> {
-  const daily = await db.attendanceDaily.findUnique({
-    where: { employeeId_workDate: { employeeId, workDate: today } },
-    select: { checkIn: true },
-  });
-  const attendedToday = !!daily?.checkIn;
-  const effectiveDate = attendedToday ? addDaysUTC(today, 1) : today;
-  return { attendedToday, effectiveDate };
-}
-
-// GET /api/my-shift — 본인 현재 시프트 + 선택 가능한 활성 패턴 목록
+// GET /api/my-shift — 본인 현재 시프트 + 선택 가능한 활성 패턴 목록(패턴별 적용일·사유)
 export async function GET() {
   try {
     const sessionR = await requireSession();
@@ -50,77 +21,10 @@ export async function GET() {
         { status: 403 }
       );
     }
-    const empId = employeeId as number;
 
-    // 오늘 KST 기준 (lib/kst-date)
-    const today = new Date(kstTodayYmd() + "T00:00:00.000Z");
-
-    const [currentEs, patterns, effective, me, rmPolicy] = await Promise.all([
-      prisma.employeeShift.findFirst({
-        where: {
-          employeeId: empId,
-          startDate: { lte: today },
-          OR: [{ endDate: null }, { endDate: { gte: today } }],
-        },
-        orderBy: { startDate: "desc" },
-        include: {
-          pattern: {
-            select: {
-              id: true,
-              name: true,
-              description: true,
-              cycleDays: true,
-              schedule: true,
-            },
-          },
-        },
-      }),
-      prisma.shiftPattern.findMany({
-        where: { isActive: true },
-        orderBy: [{ name: "asc" }],
-      }),
-      computeEffectiveDate(prisma, empId, today),
-      prisma.employee.findUnique({
-        where: { id: empId },
-        select: { attendsResearchMeeting: true },
-      }),
-      loadResearchMeetingPolicy(prisma),
-    ]);
-
-    // 연구미팅 — 참여자이고 정책이 유효할 때만. 그 외에는 null(표시 없음).
-    const researchMeeting =
-      me?.attendsResearchMeeting && rmPolicy
-        ? {
-            attends: true as const,
-            policy: rmPolicy,
-            nextDate: nextResearchMeetingDay(kstTodayYmd(), rmPolicy),
-          }
-        : null;
-
-    const currentShift = currentEs
-      ? {
-          id: currentEs.pattern.id,
-          name: currentEs.pattern.name,
-          description: currentEs.pattern.description,
-          cycleDays: currentEs.pattern.cycleDays,
-          schedule: currentEs.pattern.schedule,
-          startDate: fmtDate(currentEs.startDate),
-        }
-      : null;
-
-    return NextResponse.json({
-      currentShift,
-      patterns: patterns.map((p) => ({
-        id: p.id,
-        name: p.name,
-        description: p.description,
-        cycleDays: p.cycleDays,
-        schedule: p.schedule,
-      })),
-      attendedToday: effective.attendedToday,
-      effectiveDate: fmtDate(effective.effectiveDate),
-      researchMeeting,
-    });
+    return NextResponse.json(
+      await loadMyShiftState(prisma, employeeId as number)
+    );
   } catch (error) {
     console.error("GET /api/my-shift error:", error);
     return NextResponse.json(
@@ -143,7 +47,6 @@ export async function PUT(request: Request) {
         { status: 403 }
       );
     }
-    const empId = employeeId as number;
 
     const body = await request.json();
     const patIdNum = Number(body?.patternId);
@@ -154,69 +57,15 @@ export async function PUT(request: Request) {
       );
     }
 
-    // 1. patternId가 활성 패턴인지 확인
-    const pattern = await prisma.shiftPattern.findUnique({
-      where: { id: patIdNum },
-    });
-    if (!pattern || !pattern.isActive) {
-      return NextResponse.json(
-        { error: "유효한 시프트 패턴이 아닙니다." },
-        { status: 400 }
-      );
+    const result = await changeMyShift(prisma, employeeId as number, patIdNum);
+    if (!result.ok) {
+      return NextResponse.json({ error: result.error }, { status: result.status });
     }
-
-    // 2. 적용일은 서버에서 결정 (클라이언트 값 신뢰 금지)
-    const today = new Date(kstTodayYmd() + "T00:00:00.000Z");
-    const { effectiveDate } = await computeEffectiveDate(prisma, empId, today);
-
-    // 3. employee_shifts 갱신
-    await prisma.$transaction(async (tx) => {
-      const active = await tx.employeeShift.findFirst({
-        where: { employeeId: empId, endDate: null },
-        orderBy: { startDate: "desc" },
-      });
-
-      if (!active) {
-        // 활성 시프트 없음 → 새 레코드 생성
-        await tx.employeeShift.create({
-          data: {
-            employeeId: empId,
-            patternId: patIdNum,
-            startDate: effectiveDate,
-            endDate: null,
-          },
-        });
-        return;
-      }
-
-      if (active.startDate < effectiveDate) {
-        // 기존 시프트를 적용일 전날까지로 마감하고 새 레코드 생성
-        await tx.employeeShift.update({
-          where: { id: active.id },
-          data: { endDate: addDaysUTC(effectiveDate, -1) },
-        });
-        await tx.employeeShift.create({
-          data: {
-            employeeId: empId,
-            patternId: patIdNum,
-            startDate: effectiveDate,
-            endDate: null,
-          },
-        });
-        return;
-      }
-
-      // start_date == effectiveDate 또는 start_date > effectiveDate → patternId만 교체
-      await tx.employeeShift.update({
-        where: { id: active.id },
-        data: { patternId: patIdNum },
-      });
-    });
-
     return NextResponse.json({
       ok: true,
-      effectiveDate: fmtDate(effectiveDate),
-      patternName: pattern.name,
+      effectiveDate: result.effectiveDate,
+      effectiveReason: result.effectiveReason,
+      patternName: result.patternName,
     });
   } catch (error) {
     console.error("PUT /api/my-shift error:", error);

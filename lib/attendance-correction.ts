@@ -86,6 +86,24 @@ export function shiftEndBoundary(
   return end;
 }
 
+// 연구미팅 대체 시각 — 참여 직원 + 그 날이 미팅일이면 정책 시작·종료, 아니면 null.
+// 근무 포인트일 때만 부를 것(휴무·미배정은 대체하지 않는다 — 호출자 책임).
+// loadShiftTimes 와 lib/my-shift(새 패턴의 오늘 시작 시각)가 같이 쓴다.
+export async function researchMeetingTimesOn(
+  db: Prisma.TransactionClient | typeof prisma,
+  employeeId: number,
+  ymd: string
+): Promise<{ start: string; end: string } | null> {
+  const emp = await db.employee.findUnique({
+    where: { id: employeeId },
+    select: { attendsResearchMeeting: true },
+  });
+  if (!emp?.attendsResearchMeeting) return null;
+  const rm = await loadResearchMeetingPolicy(db);
+  if (rm && isResearchMeetingDay(ymd, rm)) return { start: rm.start, end: rm.end };
+  return null;
+}
+
 // 직원·날짜의 판정용 시프트 시각(HH:MM) — 정정 계산·반차 기본 시각(lib/half-day-info)이 같이 쓴다.
 // 조회는 lib/employee-shift loadShiftPointOn(aggregator get_employee_shift 와 같은 배정 선택).
 // 연구미팅 대체는 aggregator get_employee_shift 와 같다: 참여 직원 + 미팅일 + 근무일 point 일 때만
@@ -119,16 +137,10 @@ export async function loadShiftTimes(
     }
 
     if (work) {
-      const emp = await db.employee.findUnique({
-        where: { id: employeeId },
-        select: { attendsResearchMeeting: true },
-      });
-      if (emp?.attendsResearchMeeting) {
-        const rm = await loadResearchMeetingPolicy(db);
-        if (rm && isResearchMeetingDay(workDateStr, rm)) {
-          shiftStartHHMM = rm.start;
-          shiftEndHHMM = rm.end;
-        }
+      const rmTimes = await researchMeetingTimesOn(db, employeeId, workDateStr);
+      if (rmTimes) {
+        shiftStartHHMM = rmTimes.start;
+        shiftEndHHMM = rmTimes.end;
       }
     }
   }

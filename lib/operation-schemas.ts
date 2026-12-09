@@ -62,6 +62,23 @@ export const OPERATION_SCHEMAS: OperationSchema[] = [
     cardShow: ["correctionCategory", "date", "checkIn", "checkOut"],
   },
   {
+    id: "hr_shift_change",
+    label: "시프트 변경",
+    description: "본인의 앞으로의 근무 시프트를 관리자가 만들어 둔 시프트 중 하나로 바꾼다. 본인 것만 된다. 적용일은 시스템이 정한다(이미 출근했거나 시프트 시작 시각이 지났으면 내일부터, 아니면 오늘부터) — 날짜를 묻거나 넣지 않는다. 결과는 응답의 message(예: '10시 출근' 시프트로 변경되었습니다. 오늘(12/9 수)부터 적용됩니다.)를 그대로 안내한다. 지난 날의 출퇴근 시각을 고치는 근태정정(hr_correction)과 다르다. 다른 사람의 시프트 변경이나 시프트 패턴 생성·수정은 지원하지 않으니 화면에서 처리하도록 안내한다.",
+    triggers: ["시프트 변경", "시프트 바꿔줘", "내 시프트 바꿔", "시프트 바꿀래", "근무 시프트 변경", "근무 패턴 변경", "근무 시간대 변경", "출근 시간대 바꿔줘"],
+    app: "hr",
+    fields: [
+      { name: "pattern", label: "시프트", type: "enum", required: true,
+        validation: "표시된 시프트 중 하나를 그대로 넣는다. 어느 시프트인지 불명확하면 목록을 보여 주고 되묻는다." },
+    ],
+    steps: [
+      { api: "POST /api/internal/change-my-shift", body: ["pattern"],
+        returns: "patternName, effectiveDate, effectiveReason, message(사용자 안내 문구)" },
+    ],
+    cardTitle: "시프트 변경 확인",
+    cardShow: ["pattern"],
+  },
+  {
     id: "hr_trip_create",
     label: "출장(이벤트) 생성",
     description:

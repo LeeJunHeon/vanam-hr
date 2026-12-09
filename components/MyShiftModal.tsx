@@ -15,7 +15,7 @@ interface SchedulePoint {
   type: string;
 }
 
-interface ShiftPattern {
+interface ShiftPatternBase {
   id: number;
   name: string;
   description: string | null;
@@ -23,7 +23,21 @@ interface ShiftPattern {
   schedule: SchedulePoint[];
 }
 
-interface CurrentShift extends ShiftPattern {
+// 적용일 사유 (서버 lib/my-shift ShiftEffectiveReason 과 같음)
+type EffectiveReason =
+  | "attended"
+  | "current_shift_started"
+  | "new_shift_started"
+  | "today";
+
+// 선택 가능한 패턴 — 이 패턴을 골랐을 때의 적용일·사유·오늘 시작 시각은 서버가 정해 준다
+interface ShiftPattern extends ShiftPatternBase {
+  effectiveDate: string; // "YYYY-MM-DD"
+  effectiveReason: EffectiveReason;
+  todayStartHHMM: string | null;
+}
+
+interface CurrentShift extends ShiftPatternBase {
   startDate: string;
 }
 
@@ -38,7 +52,9 @@ interface MyShiftResponse {
   currentShift: CurrentShift | null;
   patterns: ShiftPattern[];
   attendedToday: boolean;
-  effectiveDate: string; // "YYYY-MM-DD"
+  effectiveDate: string; // "YYYY-MM-DD" — 패턴 무관(출근·현재 시프트 시작만 반영)
+  effectiveReason: EffectiveReason;
+  currentTodayStartHHMM: string | null;
   researchMeeting?: ResearchMeetingInfo | null;
 }
 
@@ -83,6 +99,25 @@ function fmtMdDow(ymd: string): string {
   const d = new Date(ymd + "T00:00:00.000Z");
   return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${DOW[d.getUTCDay()]})`;
 }
+// 적용일 안내 배너 문구 — 사유·시각·날짜는 모두 서버 값 (클라이언트에서 다시 계산하지 않는다)
+function effectiveBanner(
+  reason: EffectiveReason,
+  ymd: string,
+  currentStart: string | null,
+  newStart: string | null
+): string {
+  switch (reason) {
+    case "attended":
+      return `오늘 이미 출근하셔서, 변경한 시프트는 ${fmtMdDow(ymd)}부터 적용됩니다.`;
+    case "current_shift_started":
+      return `오늘 시프트 시작 시각(${currentStart ?? ""})이 지나서, 변경한 시프트는 ${fmtMdDow(ymd)}부터 적용됩니다.`;
+    case "new_shift_started":
+      return `선택한 시프트의 오늘 시작 시각(${newStart ?? ""})이 이미 지나서, ${fmtMdDow(ymd)}부터 적용됩니다.`;
+    default:
+      return `선택한 시프트는 오늘(${fmtMdDow(ymd)})부터 적용됩니다.`;
+  }
+}
+
 // 새 시프트를 ymd(적용일)부터 시작한다고 할 때 그 날 해당하는 schedule point.
 // 백엔드 anchor 규칙과 동일: start_date(=ymd)가 속한 주 월요일 기준 dayOffset.
 function pointForDate(
@@ -324,6 +359,14 @@ export default function MyShiftModal({
     (data?.currentShift && data.currentShift.id === selectedId
       ? data.currentShift
       : null);
+  // 선택한(현재와 다른) 패턴의 적용일·사유 — 없으면 패턴 무관 값. 모두 서버가 준 값.
+  const selectedNew =
+    selectedId !== currentId
+      ? data?.patterns.find((p) => p.id === selectedId) ?? null
+      : null;
+  const effDate = selectedNew?.effectiveDate ?? data?.effectiveDate ?? "";
+  const effReason: EffectiveReason =
+    selectedNew?.effectiveReason ?? data?.effectiveReason ?? "today";
 
   const handleChange = async () => {
     if (changeDisabled || selectedId == null) return;
@@ -439,17 +482,20 @@ export default function MyShiftModal({
             </div>
 
             {/* 적용일 안내 배너 */}
-            {data.attendedToday ? (
-              <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800">
-                오늘 이미 출근하셔서, 변경한 시프트는{" "}
-                {fmtMdDow(data.effectiveDate)}부터 적용됩니다.
-              </div>
-            ) : (
-              <div className="bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-sm text-blue-700">
-                선택한 시프트는 오늘({fmtMdDow(data.effectiveDate)})부터
-                적용됩니다.
-              </div>
-            )}
+            <div
+              className={
+                effReason === "today"
+                  ? "bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-sm text-blue-700"
+                  : "bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800"
+              }
+            >
+              {effectiveBanner(
+                effReason,
+                effDate,
+                data.currentTodayStartHHMM,
+                selectedNew?.todayStartHHMM ?? null
+              )}
+            </div>
 
             {hasMultiWeek && (
               <div className="text-[11px] leading-relaxed text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
@@ -510,7 +556,7 @@ export default function MyShiftModal({
                         <ScheduleGrid
                           schedule={p.schedule}
                           cycleDays={p.cycleDays}
-                          anchorDate={data.effectiveDate}
+                          anchorDate={p.effectiveDate}
                           researchMeeting={rm}
                         />
                       </button>
@@ -522,12 +568,12 @@ export default function MyShiftModal({
 
             {selectedPattern && selectedId !== currentId && (
               <div className="text-xs bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 text-blue-800">
-                적용일 <b>{fmtMdDow(data.effectiveDate)}</b>은{" "}
+                적용일 <b>{fmtMdDow(effDate)}</b>은{" "}
                 {(() => {
                   const pt = pointForDate(
                     selectedPattern.schedule,
                     selectedPattern.cycleDays,
-                    data.effectiveDate
+                    effDate
                   );
                   const wk =
                     selectedPattern.cycleDays > 7
@@ -536,7 +582,7 @@ export default function MyShiftModal({
                   if (!pt || pt.type === "off")
                     return <>휴무입니다.{wk}</>;
                   // 휴무가 아닌 날에만 연구미팅으로 대체 (off > 연구미팅)
-                  if (rm && isResearchMeetingDay(data.effectiveDate, rm.policy)) {
+                  if (rm && isResearchMeetingDay(effDate, rm.policy)) {
                     return (
                       <>
                         <b className="text-amber-700">연구미팅</b>{" "}
