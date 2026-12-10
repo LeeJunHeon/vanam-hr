@@ -89,7 +89,7 @@ class FakeDB:
             return None
         old = (r.get("check_in"), r.get("check_out"))
         r.update(check_in=None, check_out=None, work_minutes=None, auto_status=None,
-                 is_late=None, is_early_leave=None)
+                 is_late=None, is_early_leave=None, late_minutes=None)
         return old
 
     def upsert_attendance_daily(self, employee_id, work_date, **kw):

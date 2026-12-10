@@ -67,7 +67,7 @@ export interface ApprovedRequestForDaily {
  *      · 지난 날: markAttendanceRecalc 로 재계산 표시만 (직접 쓰지 않음)
  *      · 오늘·앞날 + 수동 보호 행: category_id 만 이 신청의 카테고리로
  *      · 오늘·앞날 그 외: upsert (checkIn/Out 기존값 유지, autoStatus normal,
- *        isLate/isEarlyLeave false, isOverridden true, overrideSource "calendar")
+ *        isLate/isEarlyLeave false, lateMinutes 0, isOverridden true, overrideSource "calendar")
  */
 export async function applyApprovedRequestToDaily(
   tx: Prisma.TransactionClient,
@@ -124,6 +124,7 @@ export async function applyApprovedRequestToDaily(
           autoStatus: "normal",
           // 휴가/외근은 지각·조퇴 판정 면제 → 명시적 false
           isLate: false,
+          lateMinutes: 0,
           isEarlyLeave: false,
           isOverridden: true,
           overrideSource: "calendar", // leave/work는 시각을 주장하지 않으므로 잠그지 않는다.
@@ -135,6 +136,7 @@ export async function applyApprovedRequestToDaily(
           autoStatus: "normal",
           // 휴가/외근은 지각·조퇴 판정 면제 → 명시적 false
           isLate: false,
+          lateMinutes: 0,
           isEarlyLeave: false,
           isOverridden: true,
           overrideSource: "calendar", // leave/work는 시각을 주장하지 않으므로 잠그지 않는다.

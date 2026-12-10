@@ -456,6 +456,7 @@ class Database:
         override_source: Optional[str] = None,    # Phase 6-2L+ C: 'calendar' | 'manual' | None
         is_late: Optional[bool] = None,           # 지각 그림자 플래그 (None=미판정)
         is_early_leave: Optional[bool] = None,    # 조퇴 그림자 플래그 (None=미판정)
+        late_minutes: Optional[int] = None,       # 지각 분 (judge_day — 0=지각 아님, None=미판정)
     ) -> Optional[int]:
         """attendance_daily UPSERT.
 
@@ -479,9 +480,9 @@ class Database:
                 INSERT INTO hr.attendance_daily
                     (employee_id, work_date, check_in, check_out, work_minutes,
                      auto_status, category_id, is_overridden, override_source,
-                     is_late, is_early_leave,
+                     is_late, is_early_leave, late_minutes,
                      created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
                 ON CONFLICT (employee_id, work_date)
                 DO UPDATE SET
                     check_in = EXCLUDED.check_in,
@@ -493,6 +494,7 @@ class Database:
                     override_source = EXCLUDED.override_source,
                     is_late = EXCLUDED.is_late,
                     is_early_leave = EXCLUDED.is_early_leave,
+                    late_minutes = EXCLUDED.late_minutes,
                     updated_at = NOW()
                 WHERE hr.attendance_daily.is_overridden = false
                    OR hr.attendance_daily.override_source = 'calendar'
@@ -500,7 +502,7 @@ class Database:
                 """,
                 (employee_id, work_date, check_in, check_out, work_minutes,
                  auto_status, category_id, is_overridden, override_source,
-                 is_late, is_early_leave),
+                 is_late, is_early_leave, late_minutes),
             )
             row = c.fetchone()
             return row[0] if row else None
@@ -573,6 +575,7 @@ class Database:
         self, employee_id: int, work_date: date,
         check_in, check_out, work_minutes, auto_status,
         is_late: Optional[bool] = None, is_early_leave: Optional[bool] = None,
+        late_minutes: Optional[int] = None,
     ):
         """manual 정정 행의 '안 고친 NULL 쪽'만 채우는 좁은 UPDATE.
         COALESCE로 이미 값이 있는 쪽은 유지, 다중 가드로 정정된 쪽/이미 채워진 쪽은 절대 안 건드림.
@@ -588,6 +591,7 @@ class Database:
                     auto_status = %s,
                     is_late = %s,
                     is_early_leave = %s,
+                    late_minutes = %s,
                     updated_at = NOW()
                 WHERE employee_id = %s AND work_date = %s
                   AND is_overridden = true AND override_source = 'manual'
@@ -598,7 +602,7 @@ class Database:
                 RETURNING id
                 """,
                 (check_in, check_out, work_minutes, auto_status,
-                 is_late, is_early_leave, employee_id, work_date),
+                 is_late, is_early_leave, late_minutes, employee_id, work_date),
             )
             row = c.fetchone()
             return row[0] if row else None
@@ -634,7 +638,7 @@ class Database:
     def sync_free_side_update(
         self, employee_id: int, work_date: date, free_side: str,
         check_in, check_out, work_minutes, auto_status,
-        is_late, is_early_leave,
+        is_late, is_early_leave, late_minutes=None,
     ):
         """반대편이 사람 정정으로 확정된 행에서, 자유면을 raw 계산값으로 동기화.
 
@@ -656,6 +660,7 @@ class Database:
                     auto_status = %s,
                     is_late = %s,
                     is_early_leave = %s,
+                    late_minutes = %s,
                     updated_at = NOW()
                 WHERE employee_id = %s AND work_date = %s
                   AND is_overridden = true AND override_source = 'manual'
@@ -672,6 +677,7 @@ class Database:
                     auto_status = %s,
                     is_late = %s,
                     is_early_leave = %s,
+                    late_minutes = %s,
                     updated_at = NOW()
                 WHERE employee_id = %s AND work_date = %s
                   AND is_overridden = true AND override_source = 'manual'
@@ -683,7 +689,7 @@ class Database:
         with self.conn.cursor() as c:
             c.execute(
                 sql,
-                (free_val, work_minutes, auto_status, is_late, is_early_leave,
+                (free_val, work_minutes, auto_status, is_late, is_early_leave, late_minutes,
                  employee_id, work_date),
             )
             row = c.fetchone()
@@ -831,7 +837,8 @@ class Database:
                 )
                 UPDATE hr.attendance_daily d
                 SET check_in = NULL, check_out = NULL, work_minutes = NULL,
-                    auto_status = NULL, is_late = NULL, is_early_leave = NULL, updated_at = NOW()
+                    auto_status = NULL, is_late = NULL, is_early_leave = NULL, late_minutes = NULL,
+                    updated_at = NOW()
                 FROM old WHERE d.id = old.id
                 RETURNING old.check_in, old.check_out
                 """,
@@ -839,6 +846,41 @@ class Database:
             )
             row = c.fetchone()
             return (row[0], row[1]) if row else None
+
+    def get_late_minutes_targets(self, before_date: date, limit: int = 200) -> list[dict]:
+        """지각 분 채우기 대상 — is_late=true AND late_minutes IS NULL 이고 work_date < before_date 인 행.
+        오래된 날짜 순. 반환: [{id, employee_id, work_date, check_in}, ...]
+        """
+        self._ensure_connected()
+        with self.conn.cursor(cursor_factory=RealDictCursor) as c:
+            c.execute(
+                """
+                SELECT d.id, d.employee_id, d.work_date, d.check_in
+                FROM hr.attendance_daily d
+                WHERE d.is_late = true
+                  AND d.late_minutes IS NULL
+                  AND d.work_date < %s
+                ORDER BY d.work_date ASC, d.employee_id ASC
+                LIMIT %s
+                """,
+                (before_date, limit),
+            )
+            return [dict(r) for r in c.fetchall()]
+
+    def set_late_minutes(self, daily_id: int, late_minutes: int) -> bool:
+        """지각 분만 채운다 — late_minutes 외 컬럼(updated_at 포함)은 SET 절에 없어 바뀌지 않는다.
+        그 사이 다른 경로가 채웠거나 지각이 풀렸으면 0행(False)."""
+        self._ensure_connected()
+        with self.conn.cursor() as c:
+            c.execute(
+                """
+                UPDATE hr.attendance_daily
+                SET late_minutes = %s
+                WHERE id = %s AND is_late = true AND late_minutes IS NULL
+                """,
+                (late_minutes, daily_id),
+            )
+            return c.rowcount > 0
 
     def get_recalc_targets(self, before_date: date, limit: int = 200) -> list[dict]:
         """needs_recalc=true 이고 work_date < before_date 인 행. 오래된 날짜 순.

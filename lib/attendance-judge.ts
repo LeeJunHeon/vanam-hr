@@ -142,7 +142,17 @@ export function shiftBoundsKst(
 
 // ── 판정 ──────────────────────────────────────────────────────────────────
 
-export type JudgeResult = [string | null, boolean | null, boolean | null];
+// [auto_status, is_late, is_early_leave, late_minutes]
+//   late_minutes: 지각이면 분절삭(출근) − 기준 출근 시각(분, 1 이상 — 유예는 빼지 않음),
+//   지각 아님 0, 미판정(is_late null) null
+export type JudgeResult = [string | null, boolean | null, boolean | null, number | null];
+
+// 지각 분 (day_rules.late_minutes_of). checkIn 은 분 절삭된 값, ref 는 지각 비교에 쓴 기준 출근 시각.
+function lateMinutesOf(isLate: boolean | null, checkIn: Date | null, ref: Date | null): number | null {
+  if (isLate === null) return null;
+  if (!isLate || !checkIn || !ref) return 0;
+  return Math.max(1, Math.floor((checkIn.getTime() - ref.getTime()) / MIN_MS));
+}
 
 export interface JudgeShiftOptions {
   lunchDeductEnabled?: boolean;
@@ -154,10 +164,11 @@ export interface JudgeShiftOptions {
   refWindow?: EffectiveWorkWindow | null;
 }
 
-// 시프트·반차 구간 판정 (day_rules.judge_shift). 반환: [auto_status, is_late, is_early_leave]
+// 시프트·반차 구간 판정 (day_rules.judge_shift). 반환: [auto_status, is_late, is_early_leave, late_minutes]
 //   시프트 없음·휴무·공휴일: 둘 다 → normal / 출근만 → working / 둘 다 없음 → absent (플래그 false)
 //   시프트 있음: 둘 다 없음 → absent / 퇴근만 → null
-//   지각 = 출근 > 시프트 시작 + grace_in (퇴근 전에도 확정; 퇴근 전이면 late 아니면 working, 조퇴 null)
+//   지각 = 분절삭(출근) > 시프트 시작 + grace_in (퇴근 전에도 확정; 퇴근 전이면 late 아니면 working, 조퇴 null)
+//     09:00 시프트·유예 0분이면 09:00:59 까지 정상, 09:01:00 부터 지각 1분
 //   조퇴 = 근무시간 < 시프트 총 − grace_out(점심·여유시간 차감) 이면서 퇴근 < 시프트 종료 − grace_out
 export function judgeShift(
   checkIn: Date | null,
@@ -176,13 +187,13 @@ export function judgeShift(
   checkOut = floorMinute(checkOut);
 
   if (!isWorkShift(shift) || opt.isHoliday) {
-    if (checkIn && checkOut) return ["normal", false, false];
-    if (checkIn && !checkOut) return ["working", false, false];
-    if (!checkIn && !checkOut) return ["absent", false, false];
-    return [null, false, false];
+    if (checkIn && checkOut) return ["normal", false, false, 0];
+    if (checkIn && !checkOut) return ["working", false, false, 0];
+    if (!checkIn && !checkOut) return ["absent", false, false, 0];
+    return [null, false, false, 0];
   }
-  if (!checkIn && !checkOut) return ["absent", null, null];
-  if (!checkIn) return [null, null, null];
+  if (!checkIn && !checkOut) return ["absent", null, null, null];
+  if (!checkIn) return [null, null, null, null];
 
   if (opt.refWindow) {
     return judgeWindow(checkIn, checkOut, opt.refWindow, graceIn, graceOut, lunchDeduct, lunchStart, lunchEnd, tripMinutes, marginHours);
@@ -190,7 +201,7 @@ export function judgeShift(
 
   const sh = parseHHMM(shift.start);
   const eh = parseHHMM(shift.end);
-  if (!sh || !eh) return [checkOut ? "normal" : "working", null, null];
+  if (!sh || !eh) return [checkOut ? "normal" : "working", null, null, null];
 
   let shiftMinutes = eh[0] * 60 + eh[1] - (sh[0] * 60 + sh[1]);
   if (shiftMinutes <= 0) shiftMinutes += 24 * 60;
@@ -198,7 +209,8 @@ export function judgeShift(
   // 시프트 시작 = 출근 시각의 KST 날짜 기준
   const shiftStart = sameKstDayAt(checkIn, sh[0], sh[1]);
   const isLate = checkIn.getTime() > shiftStart.getTime() + graceIn * MIN_MS;
-  if (!checkOut) return [isLate ? "late" : "working", isLate, null];
+  const lateMinutes = lateMinutesOf(isLate, checkIn, shiftStart);
+  if (!checkOut) return [isLate ? "late" : "working", isLate, null, lateMinutes];
 
   let actual = Math.trunc((checkOut.getTime() - checkIn.getTime()) / MIN_MS);
   let required = shiftMinutes - graceOut;
@@ -219,10 +231,10 @@ export function judgeShift(
   if (required < 0) required = 0;
   const shiftEnd = shiftStart.getTime() + shiftMinutes * MIN_MS;
   const isEarlyLeave = actual < required && checkOut.getTime() < shiftEnd - graceOut * MIN_MS;
-  return [isLate ? "late" : isEarlyLeave ? "early_leave" : "normal", isLate, isEarlyLeave];
+  return [isLate ? "late" : isEarlyLeave ? "early_leave" : "normal", isLate, isEarlyLeave, lateMinutes];
 }
 
-// 유효 근무 구간 기준 판정 (day_rules._judge_window)
+// 유효 근무 구간 기준 판정 (day_rules._judge_window). checkIn 은 judgeShift 에서 분 절삭된 값.
 function judgeWindow(
   checkIn: Date,
   checkOut: Date | null,
@@ -236,7 +248,8 @@ function judgeWindow(
   marginHours: number
 ): JudgeResult {
   const isLate = checkIn.getTime() > w.refIn.getTime() + graceIn * MIN_MS;
-  if (!checkOut) return [isLate ? "late" : "working", isLate, null];
+  const lateMinutes = lateMinutesOf(isLate, checkIn, w.refIn);
+  if (!checkOut) return [isLate ? "late" : "working", isLate, null, lateMinutes];
   const overlap = (aS: number, aE: number, bS: number, bE: number) => {
     const s = Math.max(aS, bS);
     const e = Math.min(aE, bE);
@@ -261,7 +274,7 @@ function judgeWindow(
   if (marginHours > 0) required -= tripMinutes + 2 * Math.trunc(marginHours * 60);
   if (required < 0) required = 0;
   const isEarlyLeave = actual < required && checkOut.getTime() < w.refOut.getTime() - graceOut * MIN_MS;
-  return [isLate ? "late" : isEarlyLeave ? "early_leave" : "normal", isLate, isEarlyLeave];
+  return [isLate ? "late" : isEarlyLeave ? "early_leave" : "normal", isLate, isEarlyLeave, lateMinutes];
 }
 
 // ── 그날 판정 맥락 + 하루 판정 ─────────────────────────────────────────────
@@ -350,6 +363,8 @@ export interface JudgeDayResult {
   status: string | null;
   isLate: boolean | null;
   isEarlyLeave: boolean | null;
+  /** 지각 분 — 지각이면 1 이상, 지각 아님 0, 미판정 null (JudgeResult 참고) */
+  lateMinutes: number | null;
   reason: "shift" | "allday" | "full_cover" | "exempt" | "ongoing" | "judged" | "working" | "no_checkin";
 }
 
@@ -360,17 +375,20 @@ export interface JudgeDayResult {
 //   출근만 → working(플래그 null) / 출근 없음 → 정상
 export function judgeDay(checkIn: Date | null, checkOut: Date | null, ctx: JudgeCtx): JudgeDayResult {
   const p = ctx.policy;
-  const r = (st: string | null, l: boolean | null, e: boolean | null, reason: JudgeDayResult["reason"]): JudgeDayResult => ({
-    status: st, isLate: l, isEarlyLeave: e, reason,
+  const r = (
+    st: string | null, l: boolean | null, e: boolean | null, reason: JudgeDayResult["reason"],
+    lm: number | null = l === null ? null : 0
+  ): JudgeDayResult => ({
+    status: st, isLate: l, isEarlyLeave: e, lateMinutes: lm, reason,
   });
   if (!ctx.hasRequests) {
-    const [st, l, e] = judgeShift(checkIn, checkOut, ctx.shift, p.graceInMinutes, p.graceOutMinutes, {
+    const [st, l, e, lm] = judgeShift(checkIn, checkOut, ctx.shift, p.graceInMinutes, p.graceOutMinutes, {
       lunchDeductEnabled: p.lunchDeductEnabled,
       lunchStart: p.lunchStart,
       lunchEnd: p.lunchEnd,
       isHoliday: ctx.isHoliday,
     });
-    return r(st, l, e, "shift");
+    return r(st, l, e, "shift", lm);
   }
   const w = ctx.leaveWindow;
   const now = ctx.now.getTime();
@@ -385,7 +403,7 @@ export function judgeDay(checkIn: Date | null, checkOut: Date | null, ctx: Judge
     for (const x of ctx.inRangeWork) {
       if (x.end > x.start) tripMinutes += Math.floor((x.end.getTime() - x.start.getTime()) / MIN_MS);
     }
-    const [st, l, e] = judgeShift(checkIn, checkOut, ctx.shift, p.graceInMinutes, p.graceOutMinutes, {
+    const [st, l, e, lm] = judgeShift(checkIn, checkOut, ctx.shift, p.graceInMinutes, p.graceOutMinutes, {
       lunchDeductEnabled: p.lunchDeductEnabled,
       lunchStart: p.lunchStart,
       lunchEnd: p.lunchEnd,
@@ -395,7 +413,7 @@ export function judgeDay(checkIn: Date | null, checkOut: Date | null, ctx: Judge
       isHoliday: ctx.isHoliday,
       refWindow: w,
     });
-    return r(st, l, e, "judged");
+    return r(st, l, e, "judged", lm);
   }
   if (checkIn) return r("working", null, null, "working");
   return r("normal", false, false, "no_checkin");

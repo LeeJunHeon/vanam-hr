@@ -228,6 +228,16 @@ def is_research_meeting_day(work_date: date, weekday: int, interval_weeks: int, 
 
 # ── 하루 판정 ─────────────────────────────────────────────────────────────
 
+def late_minutes_of(is_late, check_in: Optional[datetime], ref_in: Optional[datetime]) -> Optional[int]:
+    """지각 분 (웹 lateMinutesOf). check_in 은 분 절삭된 값, ref_in 은 지각 비교에 쓴 기준 출근 시각.
+    지각이면 분절삭(출근) − 기준 출근 시각(분, 1 이상 — 유예는 빼지 않음), 지각 아님 0, 미판정(None) None."""
+    if is_late is None:
+        return None
+    if not is_late or check_in is None or ref_in is None:
+        return 0
+    return max(1, int((check_in - ref_in).total_seconds() // 60))
+
+
 def judge_shift(
     check_in: Optional[datetime],
     check_out: Optional[datetime],
@@ -242,7 +252,8 @@ def judge_shift(
     is_holiday: bool = False,
     ref_window: Optional[dict] = None,
 ) -> tuple:
-    """정책 A 기반 auto_status 판정 (시프트·반차 구간). 반환: (auto_status, is_late, is_early_leave)
+    """정책 A 기반 auto_status 판정 (시프트·반차 구간).
+    반환: (auto_status, is_late, is_early_leave, late_minutes) — late_minutes 는 late_minutes_of 참고
 
     (aggregator._determine_auto_status 본문을 그대로 옮김)
     1) 시프트 정보 없거나 휴무이거나 공휴일(is_holiday): 둘 다 → normal / 출근만 → working /
@@ -250,7 +261,8 @@ def judge_shift(
     2) 시프트 있음 + 둘 다 NULL → absent
     3) 시프트 있음 + check_out만 → None (판정 보류)
     4) 시프트 있음 + check_in 있음:
-       - 출근 > 시프트 시작 + grace_in → late (퇴근 전에도 확정)
+       - 분절삭(출근) > 시프트 시작 + grace_in → late (퇴근 전에도 확정)
+         09:00 시프트·유예 0분이면 09:00:59 까지 정상, 09:01:00 부터 지각 1분
        - check_out 없음 + 지각 아님 → working
        - 근무시간 < 시프트 총 - grace_out(점심·여유시간 차감) + 퇴근 < 시프트 종료 - grace_out → early_leave
        - 그 외 → normal
@@ -268,18 +280,18 @@ def judge_shift(
         or is_holiday
     ):
         if check_in is not None and check_out is not None:
-            return "normal", False, False
+            return "normal", False, False, 0
         elif check_in is not None and check_out is None:
-            return "working", False, False
+            return "working", False, False, 0
         elif check_in is None and check_out is None:
-            return "absent", False, False
+            return "absent", False, False, 0
         else:
-            return None, False, False
+            return None, False, False, 0
 
     if check_in is None and check_out is None:
-        return "absent", None, None
+        return "absent", None, None, None
     if check_in is None and check_out is not None:
-        return None, None, None
+        return None, None, None, None
 
     if ref_window is not None:
         return _judge_window(
@@ -292,7 +304,7 @@ def judge_shift(
         sh_h, sh_m = map(int, shift_info["start"].split(":"))
         eh_h, eh_m = map(int, shift_info["end"].split(":"))
     except (ValueError, AttributeError):
-        return ("working" if check_out is None else "normal"), None, None
+        return ("working" if check_out is None else "normal"), None, None, None
 
     shift_minutes = (eh_h * 60 + eh_m) - (sh_h * 60 + sh_m)
     if shift_minutes <= 0:
@@ -302,9 +314,10 @@ def judge_shift(
     shift_start_dt = check_in.replace(hour=sh_h, minute=sh_m, second=0, microsecond=0)
     late_threshold = shift_start_dt + timedelta(minutes=grace_in_minutes)
     is_late = check_in > late_threshold
+    late_minutes = late_minutes_of(is_late, check_in, shift_start_dt)
 
     if check_out is None:
-        return ("late" if is_late else "working"), is_late, None
+        return ("late" if is_late else "working"), is_late, None, late_minutes
 
     actual_minutes = int((check_out - check_in).total_seconds() / 60)
 
@@ -347,18 +360,20 @@ def judge_shift(
     early_threshold = shift_end_dt - timedelta(minutes=grace_out_minutes)
     is_early_leave = actual_minutes < required_minutes and check_out < early_threshold
     auto_status = "late" if is_late else ("early_leave" if is_early_leave else "normal")
-    return auto_status, is_late, is_early_leave
+    return auto_status, is_late, is_early_leave, late_minutes
 
 
 def _judge_window(
     check_in, check_out, win, grace_in_minutes, grace_out_minutes,
     lunch_deduct_enabled, lunch_start_str, lunch_end_str, trip_minutes, margin_hours,
 ):
-    """유효 근무 구간 기준 판정 (반차 등). (aggregator._determine_with_window 본문을 그대로 옮김)"""
+    """유효 근무 구간 기준 판정 (반차 등). (aggregator._determine_with_window 본문을 그대로 옮김)
+    check_in 은 judge_shift 에서 분 절삭된 값."""
     ref_in, ref_out = win["ref_in"], win["ref_out"]
     is_late = check_in > ref_in + timedelta(minutes=grace_in_minutes)
+    late_minutes = late_minutes_of(is_late, check_in, ref_in)
     if check_out is None:
-        return ("late" if is_late else "working"), is_late, None
+        return ("late" if is_late else "working"), is_late, None, late_minutes
 
     def _lunch_bounds(base):
         ls_h, ls_m = map(int, str(lunch_start_str).split(":"))
@@ -388,7 +403,7 @@ def _judge_window(
     early_threshold = ref_out - timedelta(minutes=grace_out_minutes)
     is_early_leave = actual_minutes < required_minutes and check_out < early_threshold
     auto_status = "late" if is_late else ("early_leave" if is_early_leave else "normal")
-    return auto_status, is_late, is_early_leave
+    return auto_status, is_late, is_early_leave, late_minutes
 
 
 def build_judge_ctx(
@@ -480,20 +495,23 @@ def judge_day(check_in: Optional[datetime], check_out: Optional[datetime], ctx: 
       5) 출근 있고 (퇴근 있음 또는 반차 구간 있음) → 반차 구간 판정 또는 시프트 판정(점심·여유시간 포함)
       6) 출근만 → working(플래그 NULL)
       7) 출근 없음 → 정상 — reason 'no_checkin' (반차만 있는 날의 행 만들기·결근은 호출자 흐름)
-    반환: {status, is_late, is_early_leave, reason}
+    반환: {status, is_late, is_early_leave, late_minutes, reason}
+      late_minutes: 지각이면 1 이상, 지각 아님 0, 미판정(is_late None) None
     """
-    def _r(st, l, e, reason):
-        return {"status": st, "is_late": l, "is_early_leave": e, "reason": reason}
+    def _r(st, l, e, reason, lm=...):
+        if lm is ...:
+            lm = None if l is None else 0
+        return {"status": st, "is_late": l, "is_early_leave": e, "late_minutes": lm, "reason": reason}
 
     shift = ctx["shift_info"]
     if not ctx["has_requests"]:
-        st, l, e = judge_shift(
+        st, l, e, lm = judge_shift(
             check_in, check_out, shift, ctx["grace_in"], ctx["grace_out"],
             lunch_deduct_enabled=ctx["lunch_deduct_enabled"],
             lunch_start_str=ctx["lunch_start"], lunch_end_str=ctx["lunch_end"],
             is_holiday=ctx["is_holiday"],
         )
-        return _r(st, l, e, "shift")
+        return _r(st, l, e, "shift", lm)
 
     win = ctx["leave_window"]
     now = ctx["now"]
@@ -512,7 +530,7 @@ def judge_day(check_in: Optional[datetime], check_out: Optional[datetime], ctx: 
             ci, co = r["corrected_check_in"], r["corrected_check_out"]
             if co > ci:
                 trip_minutes += int((co - ci).total_seconds() // 60)
-        st, l, e = judge_shift(
+        st, l, e, lm = judge_shift(
             check_in, check_out, shift, ctx["grace_in"], ctx["grace_out"],
             lunch_deduct_enabled=ctx["lunch_deduct_enabled"],
             lunch_start_str=ctx["lunch_start"], lunch_end_str=ctx["lunch_end"],
@@ -520,10 +538,34 @@ def judge_day(check_in: Optional[datetime], check_out: Optional[datetime], ctx: 
             trip_minutes=trip_minutes, margin_hours=ctx["margin_hours"] if work else 0.0,
             is_holiday=ctx["is_holiday"], ref_window=win,
         )
-        return _r(st, l, e, "judged")
+        return _r(st, l, e, "judged", lm)
     if check_in is not None:
         return _r("working", None, None, "working")
     return _r("normal", False, False, "no_checkin")
+
+
+def backfill_late_minutes(check_in: Optional[datetime], ctx: Optional[dict]) -> int:
+    """기존 지각 행(is_late=true, late_minutes NULL)의 지각 분 — 저장된 check_in 과 그날 판정 맥락으로만 계산.
+
+    기준 출근 시각은 judge_day 가 지각 비교에 쓰는 값과 같다: 신청 있는 날 반차 등 유효 근무 구간이 있으면
+    그 구간의 기준 출근(ref_in), 아니면 시프트 시작. 행은 이미 지각으로 저장돼 있으므로 유예는 보지 않는다
+    (지각 분은 유예를 빼지 않는다). 계산 결과가 0 이하이거나 맥락을 만들 수 없으면 0 (다시 고르지 않게).
+    """
+    if check_in is None or ctx is None:
+        return 0
+    if check_in.tzinfo is not None:
+        check_in = check_in.astimezone(KST)
+    win = ctx["leave_window"] if ctx.get("has_requests") else None
+    if win is not None and win.get("full_cover"):
+        return 0
+    try:
+        _, _, _, lm = judge_shift(
+            check_in, None, ctx["shift_info"], 0, 0,
+            is_holiday=ctx.get("is_holiday", False), ref_window=win,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return 0
+    return lm if isinstance(lm, int) and lm > 0 else 0
 
 
 # ── 하루 출퇴근 (근무일 창 [S, E) = cutoff 시각 ~ 다음 날 cutoff 시각) ─────────────

@@ -353,6 +353,8 @@ model AttendanceDaily {
   autoStatus       String?   @map("auto_status") @db.VarChar(50)
   isLate           Boolean?  @map("is_late")
   isEarlyLeave     Boolean?  @map("is_early_leave")
+  /// 지각 분 — NULL 아직 계산 안 됨(기존 행·미판정), 0 지각 아님, 1 이상 지각 분 (판정이 is_late 와 함께 씀)
+  lateMinutes      Int?      @map("late_minutes")
   needsRecalc      Boolean   @default(false) @map("needs_recalc")
   categoryId       Int?      @map("category_id")
   isOverridden     Boolean   @default(false) @map("is_overridden")

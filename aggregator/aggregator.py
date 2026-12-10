@@ -23,6 +23,12 @@ is_overridden=true 인 row는 건드리지 않음.
   같은 하루 계산(_process_employee_work_date)으로 다시 계산한 뒤 표시를 내린다.
 - 결과가 no_data 이고 표시용 빈 행이면 행을 지운다. 이 경로는 알림을 보내지 않는다.
 
+기존 지각 행의 지각 분 채우기 (late_minutes):
+- is_late=true AND late_minutes IS NULL 인 오늘 이전 행을 매 사이클 최대 200건, 저장된 check_in 과
+  그날 판정 맥락(시프트·휴가 구간)으로 지각 분만 계산해 late_minutes 만 UPDATE (day_rules.backfill_late_minutes).
+- presence_raw 를 다시 읽지 않는다(원본 기록이 없는 옛 날짜 보호). 다른 컬럼은 바꾸지 않는다.
+- 0 이하·맥락 없음 → 0 (다시 고르지 않게).
+
 요청 흔적 행 정리:
 - 신청(정정 제외)이 없는 날이 no_data 로 끝나면, calendar 보정만 남은 빈 행(출퇴근 없음·미확정·
   사유 없음)을 지운다(취소된 휴가·외근의 흔적). 매 사이클과 재계산 경로 모두.
@@ -99,6 +105,7 @@ from db import Database
 from logger import setup_logger
 from day_rules import (
     LEAVE_WORK_TYPES,
+    backfill_late_minutes,
     build_judge_ctx,
     carry_end,
     day_presence,
@@ -115,6 +122,9 @@ KST = timezone(timedelta(hours=9))
 
 # 사이클당 지난 날 재계산(needs_recalc) 최대 처리 건수
 RECALC_BATCH_LIMIT = 200
+
+# 사이클당 기존 지각 행 지각 분 채우기 최대 처리 건수
+LATE_MINUTES_BATCH_LIMIT = 200
 
 # 수동 정정 행에서 구분(category)을 맞출 신청 카테고리 type (근태 정정 'correction' 제외)
 MANUAL_ROW_CATEGORY_TYPES = LEAVE_WORK_TYPES
@@ -377,6 +387,13 @@ class Aggregator:
                         f"  [재계산] 직원 {t_emp_id} work_date={t_date} 표시 해제 실패: {e2}"
                     )
 
+        # 기존 지각 행의 지각 분 채우기 — late_minutes 만 UPDATE (하루 재계산은 쓰지 않는다)
+        late_fill_count = 0
+        try:
+            late_fill_count = self._fill_late_minutes(today, cutoff_hour, now)
+        except Exception as e:
+            self.logger.error(f"_fill_late_minutes 예외: {e}")
+
         # 직전 근무일 비정상 알림 — 직원 루프 밖에서 사이클당 1회 (대상은 DB가 추림)
         try:
             self._check_attendance_alerts(today, now, holiday_name=holiday_cache.get(today))
@@ -410,8 +427,52 @@ class Aggregator:
         self.logger.info(
             f"=== 사이클 종료: {total:.3f}s "
             f"(upsert {upsert_count}, no_data {skip_no_data}, overridden {skip_overridden}, "
-            f"recalc {recalc_count}) ==="
+            f"recalc {recalc_count}, late_minutes {late_fill_count}) ==="
         )
+
+    def _fill_late_minutes(self, today, cutoff_hour: int, now: datetime) -> int:
+        """기존 지각 행(is_late=true, late_minutes NULL, 오늘 이전)의 지각 분만 채운다. 반환: 채운 건수.
+
+        행에 저장된 check_in 과 그날 판정 맥락(시프트·살아 있는 신청·공휴일)으로 계산한다
+        (day_rules.backfill_late_minutes). presence_raw 를 다시 읽는 _process_employee_work_date 는 쓰지 않는다.
+        행 하나의 예외는 0 을 써서 다시 고르지 않게 하고 다음 행으로 넘어간다.
+        """
+        targets = self.db.get_late_minutes_targets(today, LATE_MINUTES_BATCH_LIMIT)
+        if not targets:
+            return 0
+        filled = 0
+        zero = 0
+        holidays: dict = {}
+        for t in targets:
+            emp_id, wd = t["employee_id"], t["work_date"]
+            try:
+                if wd not in holidays:
+                    holidays[wd] = self.db.get_holiday(wd)
+                requests = [
+                    r for r in self.db.get_active_requests(emp_id, wd)
+                    if r.get("category_type") != "correction"
+                ]
+                ctx = build_judge_ctx(
+                    requests, self.db.get_employee_shift(emp_id, wd), wd, cutoff_hour,
+                    holidays[wd] is not None, now,
+                )
+                minutes = backfill_late_minutes(t["check_in"], ctx)
+            except Exception as e:
+                self.logger.error(
+                    f"  [지각분] 직원 {emp_id} work_date={wd} 맥락 계산 예외: {e} — 0 으로 채움"
+                )
+                minutes = 0
+            try:
+                if self.db.set_late_minutes(t["id"], minutes):
+                    filled += 1
+                    if minutes == 0:
+                        zero += 1
+            except Exception as e:
+                self.logger.error(f"  [지각분] 직원 {emp_id} work_date={wd} UPDATE 예외: {e}")
+        self.logger.info(
+            f"  [지각분] 기존 지각 행 지각 분 채움 {filled}/{len(targets)}건 (0분 {zero}건)"
+        )
+        return filled
 
     def _process_employee_work_date(
         self,
@@ -594,6 +655,7 @@ class Aggregator:
             judged = judge_day(check_in, check_out, judge_ctx)
             auto_status = judged["status"]
             is_late_flag, is_early_flag = judged["is_late"], judged["is_early_leave"]
+            late_minutes = judged["late_minutes"]
             if judged["reason"] == "ongoing":
                 # 외근/출장 진행 중 → 퇴근/조퇴 확정 보류, '근무중(외근중)'으로 둔다.
                 # check_out도 비워 점심 끊김 시각이 퇴근으로 굳지 않게 한다.
@@ -603,6 +665,7 @@ class Aggregator:
                 #  - 진행 중인 오늘 → 평가 보류
                 #  - 마감된 지난 날 → 결근(구분은 휴가 그대로). 조건은 무기록 결근 행과 같다.
                 is_late_flag, is_early_flag = None, None
+                late_minutes = None
                 auto_status = None
                 if (
                     cycle_today is not None
@@ -645,6 +708,7 @@ class Aggregator:
                         override_source=None,
                         is_late=None,
                         is_early_leave=None,
+                        late_minutes=None,
                     )
                     if new_id is not None:
                         self.logger.info(
@@ -665,6 +729,7 @@ class Aggregator:
             judged = judge_day(check_in, check_out, judge_ctx)
             auto_status = judged["status"]
             is_late_flag, is_early_flag = judged["is_late"], judged["is_early_leave"]
+            late_minutes = judged["late_minutes"]
 
             # Phase 6-2L+ B-3: 공휴일이면 결근(absent) 면제 → daily 행 만들지 않음.
             # 출근기록이 있어 normal/working/late/early_leave가 나오면 평소대로 INSERT.
@@ -702,6 +767,7 @@ class Aggregator:
             override_source=override_source,
             is_late=is_late_flag,
             is_early_leave=is_early_flag,
+            late_minutes=late_minutes,
         )
 
         if new_id is None:
@@ -955,6 +1021,7 @@ class Aggregator:
                 check_in=final_in, check_out=final_out,
                 work_minutes=sync_work_minutes, auto_status=sync_status,
                 is_late=sync_is_late, is_early_leave=sync_is_early,
+                late_minutes=sync_j["late_minutes"],
             )
             if new_id is not None:
                 self.logger.info(
@@ -1005,6 +1072,7 @@ class Aggregator:
             check_in=final_in, check_out=final_out,
             work_minutes=new_work_minutes, auto_status=new_auto_status,
             is_late=new_is_late, is_early_leave=new_is_early,
+            late_minutes=bf_j["late_minutes"],
         )
         if new_id is not None:
             self.logger.info(

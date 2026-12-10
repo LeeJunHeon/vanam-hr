@@ -22,6 +22,7 @@
 
 ## 테스트
 - aggregator 하루 계산 테스트(가짜 DB): `python tests/aggregator/test_day_presence.py` (프로젝트 루트에서)
+- 기존 지각 행 지각 분 채우기 테스트: `python tests/aggregator/test_late_minutes.py` (프로젝트 루트에서)
 - 웹과 같아야 하는 규칙(day_rules.py)을 바꾸면 `npm run parity`
 
 ## 로컬 실행

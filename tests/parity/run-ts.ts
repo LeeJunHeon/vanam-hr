@@ -86,7 +86,7 @@ out.judge_day = cases.judge_day.map((c: any) => {
     timedEventMarginHours: Number(pol.timed_event_margin_hours),
   });
   const j = judgeDay(dt(c.check_in), dt(c.check_out), ctx);
-  return [j.status, j.isLate, j.isEarlyLeave];
+  return [j.status, j.isLate, j.isEarlyLeave, j.lateMinutes];
 });
 
 out.shift_point = cases.shift_point.map((c: any) => {

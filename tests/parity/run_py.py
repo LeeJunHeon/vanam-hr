@@ -90,7 +90,7 @@ def main():
             timed_event_margin_hours=float(pol["timed_event_margin_hours"]),
         )
         j = day_rules.judge_day(dt(c["check_in"]), dt(c["check_out"]), ctx)
-        out["judge_day"].append([j["status"], j["is_late"], j["is_early_leave"]])
+        out["judge_day"].append([j["status"], j["is_late"], j["is_early_leave"], j["late_minutes"]])
 
     out["shift_point"] = []
     for c in cases["shift_point"]:

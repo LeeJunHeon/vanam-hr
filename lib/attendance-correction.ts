@@ -59,12 +59,12 @@ export function determineAttendanceFlags(
   graceOut: number,
   isHoliday: boolean = false,
   window: EffectiveWorkWindow | null = null
-): { isLate: boolean | null; isEarlyLeave: boolean | null } {
-  const [, isLate, isEarlyLeave] = judgeShift(
+): { isLate: boolean | null; isEarlyLeave: boolean | null; lateMinutes: number | null } {
+  const [, isLate, isEarlyLeave, lateMinutes] = judgeShift(
     checkIn, checkOut, { start: startHHMM, end: endHHMM }, graceIn, graceOut,
     { isHoliday, refWindow: window }
   );
-  return { isLate, isEarlyLeave };
+  return { isLate, isEarlyLeave, lateMinutes };
 }
 
 // 그 날 시프트 종료 시각의 Date. 자정을 넘는 시프트(end <= start)는 다음날로 계산한다.
@@ -185,6 +185,7 @@ export async function computeCorrectedDaily(
   autoStatus: string | null;
   isLate: boolean | null;
   isEarlyLeave: boolean | null;
+  lateMinutes: number | null;
 }> {
   checkIn = floorMinute(checkIn);
   checkOut = floorMinute(checkOut);
@@ -226,7 +227,9 @@ export async function computeCorrectedDaily(
     policy
   );
   const j = judgeDay(checkIn, checkOut, ctx);
-  return { workMinutes, autoStatus: j.status, isLate: j.isLate, isEarlyLeave: j.isEarlyLeave };
+  return {
+    workMinutes, autoStatus: j.status, isLate: j.isLate, isEarlyLeave: j.isEarlyLeave, lateMinutes: j.lateMinutes,
+  };
 }
 
 // 정정(correction)을 attendance_daily에 반영하는 공통 함수.
@@ -264,7 +267,9 @@ export async function applyCorrectionToDaily(
   );
   const newWorkMinutes = derived.workMinutes;
   const newAutoStatus = derived.autoStatus;
-  const newFlags = { isLate: derived.isLate, isEarlyLeave: derived.isEarlyLeave };
+  const newFlags = {
+    isLate: derived.isLate, isEarlyLeave: derived.isEarlyLeave, lateMinutes: derived.lateMinutes,
+  };
 
   // 실제로 정정한 항목만 original에 백업한다.
   // - 출근 정정(correctedCheckIn 있음) + 아직 originalCheckIn 백업 전 → 출근 원본 백업
@@ -292,6 +297,7 @@ export async function applyCorrectionToDaily(
       autoStatus: newAutoStatus,
       // auto_status 와 같은 기준으로 판정해 함께 저장 (null = 판정 불가)
       isLate: newFlags.isLate,
+      lateMinutes: newFlags.lateMinutes,
       isEarlyLeave: newFlags.isEarlyLeave,
       isOverridden: true,
       overrideSource: "manual",
@@ -304,6 +310,7 @@ export async function applyCorrectionToDaily(
       autoStatus: newAutoStatus,
       // auto_status 와 같은 기준으로 판정해 함께 저장 (null = 판정 불가)
       isLate: newFlags.isLate,
+      lateMinutes: newFlags.lateMinutes,
       isEarlyLeave: newFlags.isEarlyLeave,
       isOverridden: true,
       overrideSource: "manual",
