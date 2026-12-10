@@ -379,6 +379,19 @@ model AttendanceDaily {
   @@schema("hr")
 }
 
+// 잔여 연차 마이너스 알림 기록 (lib/leave-negative-notice). 테이블은 DB에 이미 존재. 마이그레이션 생성 금지.
+// UNIQUE(employee_id, year)로 직원·연도당 한 번만 알린다. 잔여가 0 이상으로 돌아오면 지운다(다시 마이너스면 다시 알림).
+model LeaveNegativeNoticeLog {
+  id         Int      @id @default(autoincrement())
+  employeeId Int      @map("employee_id")
+  year       Int
+  sentAt     DateTime @default(now()) @map("sent_at") @db.Timestamptz(6)
+
+  @@unique([employeeId, year], map: "leave_negative_notice_log_employee_year_key")
+  @@map("leave_negative_notice_log")
+  @@schema("hr")
+}
+
 // 근무 시작 전 'WiFi 연결 확인' 알림 발송 로그 (aggregator 전용).
 // 테이블은 DB에 이미 존재. 마이그레이션 생성 금지.
 // UNIQUE(employee_id, work_date)로 하루 1회 발송을 보장한다.

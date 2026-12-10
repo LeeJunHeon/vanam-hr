@@ -9,6 +9,7 @@
 //   late_penalty_minutes_enabled  "true"/"false"  시간 규칙                (기본 true)
 //   late_penalty_minutes_every    정수 ≥ 1 (분)   M분마다                  (기본 480)
 //   late_penalty_minutes_days     0.5 단위 > 0    Y일 차감                 (기본 1)
+//   late_penalty_notify_employee_id  직원 id      잔여 연차 마이너스 알림 받을 사람 (비면 대체 결재자, lib/leave-negative-notice)
 //
 // 계산(직원·역년 1/1~12/31, 연차 계산과 같은 연도):
 //   지각 = attendance_daily.is_late = true 인 날, 지각 분 = late_minutes (NULL 은 0). 조퇴는 넣지 않는다.
@@ -27,6 +28,7 @@ export const LATE_PENALTY_KEYS = {
   minutesEnabled: "late_penalty_minutes_enabled",
   minutesEvery: "late_penalty_minutes_every",
   minutesDays: "late_penalty_minutes_days",
+  notifyEmployeeId: "late_penalty_notify_employee_id",
 } as const;
 
 export interface LatePenaltySettings {
@@ -38,6 +40,7 @@ export interface LatePenaltySettings {
   minutesEnabled: boolean;
   minutesEvery: number; // 분
   minutesDays: number;
+  notifyEmployeeId: number | null; // 마이너스 알림 받을 사람 (null = 대체 결재자)
 }
 
 export const LATE_PENALTY_DEFAULTS: LatePenaltySettings = {
@@ -49,6 +52,7 @@ export const LATE_PENALTY_DEFAULTS: LatePenaltySettings = {
   minutesEnabled: true,
   minutesEvery: 480,
   minutesDays: 1,
+  notifyEmployeeId: null,
 };
 
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -68,6 +72,9 @@ export function validateLatePenaltySettings(
 ): { ok: true; settings: LatePenaltySettings } | { ok: false; error: string } {
   const b = (input ?? {}) as Record<string, unknown>;
   const startRaw = typeof b.startDate === "string" ? b.startDate.trim() : "";
+  const notifyRaw = b.notifyEmployeeId;
+  const notifyEmployeeId =
+    notifyRaw === null || notifyRaw === undefined || notifyRaw === "" ? null : Number(notifyRaw);
   const s: LatePenaltySettings = {
     enabled: Boolean(b.enabled),
     startDate: startRaw === "" ? null : startRaw,
@@ -77,7 +84,11 @@ export function validateLatePenaltySettings(
     minutesEnabled: Boolean(b.minutesEnabled),
     minutesEvery: Number(b.minutesEvery),
     minutesDays: Number(b.minutesDays),
+    notifyEmployeeId,
   };
+  if (s.notifyEmployeeId !== null && !isPosInt(s.notifyEmployeeId)) {
+    return { ok: false, error: "알림 받을 사람이 올바르지 않습니다." };
+  }
   if (s.startDate !== null && !isYmd(s.startDate)) {
     return { ok: false, error: "적용 시작일이 올바른 날짜(YYYY-MM-DD)가 아닙니다." };
   }
@@ -89,6 +100,20 @@ export function validateLatePenaltySettings(
   if (!isPosInt(s.minutesEvery)) return { ok: false, error: "시간 규칙의 시간은 1분 이상(분 단위 정수)이어야 합니다." };
   if (!isHalfStep(s.minutesDays)) return { ok: false, error: "시간 규칙의 차감 일수는 0.5 단위로 0보다 커야 합니다." };
   return { ok: true, settings: s };
+}
+
+// 설정 검증 + 알림 받을 사람이 활성 직원인지 (PUT 용).
+export async function validateLatePenaltySettingsForSave(
+  input: unknown
+): Promise<{ ok: true; settings: LatePenaltySettings } | { ok: false; error: string }> {
+  const v = validateLatePenaltySettings(input);
+  if (!v.ok || v.settings.notifyEmployeeId === null) return v;
+  const emp = await prisma.employee.findUnique({
+    where: { id: v.settings.notifyEmployeeId },
+    select: { isActive: true },
+  });
+  if (!emp?.isActive) return { ok: false, error: "알림 받을 사람은 재직 중인 직원이어야 합니다." };
+  return v;
 }
 
 // 설정 읽기 — 행이 없거나 값이 깨졌으면 그 항목만 기본값.
@@ -120,6 +145,7 @@ export async function getLatePenaltySettings(): Promise<LatePenaltySettings> {
     minutesEnabled: bool(LATE_PENALTY_KEYS.minutesEnabled, D.minutesEnabled),
     minutesEvery: num(LATE_PENALTY_KEYS.minutesEvery, D.minutesEvery, isPosInt),
     minutesDays: num(LATE_PENALTY_KEYS.minutesDays, D.minutesDays, isHalfStep),
+    notifyEmployeeId: num(LATE_PENALTY_KEYS.notifyEmployeeId, NaN, isPosInt) || null,
   };
 }
 
@@ -135,6 +161,11 @@ export async function saveLatePenaltySettings(s: LatePenaltySettings): Promise<v
     { key: K.minutesEnabled, value: String(s.minutesEnabled), description: "지각 차감 시간 규칙 on/off" },
     { key: K.minutesEvery, value: String(s.minutesEvery), description: "지각 차감 시간 규칙 — M분마다" },
     { key: K.minutesDays, value: String(s.minutesDays), description: "지각 차감 시간 규칙 — 차감 일수(0.5 단위)" },
+    {
+      key: K.notifyEmployeeId,
+      value: s.notifyEmployeeId === null ? "" : String(s.notifyEmployeeId),
+      description: "잔여 연차 마이너스 알림 받을 직원 id (비면 대체 결재자)",
+    },
   ];
   await prisma.$transaction(
     upserts.map((u) =>

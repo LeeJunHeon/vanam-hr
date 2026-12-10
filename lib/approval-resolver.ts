@@ -62,6 +62,16 @@ export function createDelegationHoursLoader(db: Db) {
   };
 }
 
+// 대체 결재자(policy_settings.fallback_approver_employee_id) — 없거나 값이 깨졌으면 null.
+// 결재선 계산(resolveApprovers)과 잔여 연차 마이너스 알림(lib/leave-negative-notice)이 같이 쓴다.
+export async function getFallbackApproverId(db: Db = prisma): Promise<number | null> {
+  const fb = await db.policySetting.findUnique({
+    where: { key: "fallback_approver_employee_id" },
+  });
+  const fbId = fb ? Number(fb.value) : NaN;
+  return Number.isInteger(fbId) ? fbId : null;
+}
+
 // 직원의 부서 결재선을 계산한다.
 // - 부서에 approval_line이 있으면 그 approverIds/approvalMode/deputyApproverId.
 // - 없으면 fallback 결재자(policy_settings.fallback_approver_employee_id) 단독, mode='any'.
@@ -96,11 +106,8 @@ export async function resolveApprovers(
     approvalMode = line.approvalMode === "any" ? "any" : "all";
     deputyApproverId = line.deputyApproverId;
   } else {
-    const fb = await db.policySetting.findUnique({
-      where: { key: "fallback_approver_employee_id" },
-    });
-    const fbId = fb ? Number(fb.value) : NaN;
-    if (Number.isInteger(fbId)) {
+    const fbId = await getFallbackApproverId(db);
+    if (fbId !== null) {
       approverIds = [fbId];
       approvalMode = "any";
     }

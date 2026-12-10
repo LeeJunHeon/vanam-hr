@@ -13,7 +13,8 @@
     "test:perf-open": "node --import tsx --test tests/performance/open-notify.test.ts",
     "test:half-day": "node --import tsx --experimental-test-module-mocks --test tests/half-day/half-day.test.ts tests/half-day/retime-api.test.ts tests/half-day/create-request.test.ts",
     "test:my-shift": "node --import tsx --experimental-test-module-mocks --test tests/my-shift/effective-date.test.ts tests/my-shift/plan.test.ts",
-    "test:late-penalty": "node --import tsx --experimental-test-module-mocks --test tests/late-penalty/late-penalty.test.ts"
+    "test:late-penalty": "node --import tsx --experimental-test-module-mocks --test tests/late-penalty/late-penalty.test.ts",
+    "test:leave-negative": "node --import tsx --experimental-test-module-mocks --test tests/leave-negative/leave-negative.test.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.4.2",

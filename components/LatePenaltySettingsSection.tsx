@@ -15,6 +15,18 @@ interface Form {
   minutesEnabled: boolean;
   hoursEvery: string; // 시간 (저장은 분)
   minutesDays: string;
+  notifyEmployeeId: string; // "" = 대체 결재자
+}
+
+interface EmployeeOption {
+  id: number;
+  name: string;
+  departmentName: string | null;
+}
+
+interface Loaded {
+  form: Form;
+  fallbackName: string | null; // 대체 결재자 이름 (없으면 null)
 }
 
 const DEFAULT_FORM: Form = {
@@ -26,15 +38,16 @@ const DEFAULT_FORM: Form = {
   minutesEnabled: true,
   hoursEvery: "8",
   minutesDays: "1",
+  notifyEmployeeId: "",
 };
 
 // 저장된 설정 → 화면 값 (실패하면 null)
-async function loadForm(): Promise<Form | null> {
+async function loadForm(): Promise<Loaded | null> {
   try {
     const res = await fetch("/api/annual-leave/late-penalty");
     if (!res.ok) return null;
     const d = await res.json();
-    return {
+    const form: Form = {
       enabled: Boolean(d.enabled),
       startDate: d.startDate ?? "",
       countEnabled: Boolean(d.countEnabled),
@@ -43,10 +56,27 @@ async function loadForm(): Promise<Form | null> {
       minutesEnabled: Boolean(d.minutesEnabled),
       hoursEvery: String(Number(d.minutesEvery) / 60),
       minutesDays: String(d.minutesDays),
+      notifyEmployeeId: d.notifyEmployeeId ? String(d.notifyEmployeeId) : "",
     };
+    return { form, fallbackName: d.fallbackApprover?.name ?? null };
   } catch (e) {
     console.error("late-penalty fetch error:", e);
     return null;
+  }
+}
+
+// 재직 직원 목록 (알림 받을 사람 선택용)
+async function loadEmployees(): Promise<EmployeeOption[]> {
+  try {
+    const res = await fetch("/api/employees?includeInactive=false");
+    if (!res.ok) return [];
+    const list: { id: number; name: string; departmentName: string | null; isActive?: boolean }[] = await res.json();
+    return list
+      .filter((e) => e.isActive !== false)
+      .map((e) => ({ id: e.id, name: e.name, departmentName: e.departmentName ?? null }));
+  } catch (e) {
+    console.error("employees fetch error:", e);
+    return [];
   }
 }
 
@@ -77,6 +107,13 @@ export default function LatePenaltySettingsSection() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState("");
+  const [fallbackName, setFallbackName] = useState<string | null>(null);
+  const [employees, setEmployees] = useState<EmployeeOption[]>([]);
+
+  const applyLoaded = (l: Loaded) => {
+    setForm(l.form);
+    setFallbackName(l.fallbackName);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -87,9 +124,10 @@ export default function LatePenaltySettingsSection() {
   useEffect(() => {
     let alive = true;
     (async () => {
-      const f = await loadForm();
+      const [f, emps] = await Promise.all([loadForm(), loadEmployees()]);
       if (!alive) return;
-      if (f) setForm(f);
+      if (f) applyLoaded(f);
+      setEmployees(emps);
       setLoading(false);
     })();
     return () => {
@@ -124,12 +162,13 @@ export default function LatePenaltySettingsSection() {
           minutesEnabled: form.minutesEnabled,
           minutesEvery,
           minutesDays: Number(form.minutesDays),
+          notifyEmployeeId: form.notifyEmployeeId === "" ? null : Number(form.notifyEmployeeId),
         }),
       });
       if (res.ok) {
         showToast("저장되었습니다.");
         const f = await loadForm();
-        if (f) setForm(f);
+        if (f) applyLoaded(f);
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.error ?? "저장 실패");
@@ -239,6 +278,29 @@ export default function LatePenaltySettingsSection() {
               일 차감
             </div>
           </div>
+          {/* 잔여 연차 마이너스 알림 받을 사람 */}
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">
+              잔여 연차가 마이너스가 되면 알림 받을 사람
+            </label>
+            <select
+              value={form.notifyEmployeeId}
+              onChange={(e) => set("notifyEmployeeId", e.target.value)}
+              className="w-full sm:w-80 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-200"
+            >
+              <option value="">
+                {fallbackName ? `대체 결재자(현재 ${fallbackName})` : "대체 결재자(현재 지정 안 됨)"}
+              </option>
+              {employees.map((e) => (
+                <option key={e.id} value={String(e.id)}>
+                  {e.name}
+                  {e.departmentName ? ` · ${e.departmentName}` : ""}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-gray-400 mt-1">본인에게는 항상 알림이 갑니다.</p>
+          </div>
+
           <p className="text-xs text-gray-400">
             규칙은 찰 때마다 반복 차감하고, 두 규칙은 따로 계산해 더합니다. 연도(1/1~12/31)별로 계산하며
             잔여 연차가 마이너스가 될 수 있습니다.
