@@ -3,6 +3,7 @@ import type { Prisma } from "@/app/generated/prisma/client";
 import { resolveShiftPoint, isWorkPoint } from "@/lib/shift-schedule";
 import { assignmentOn, loadShiftAssignments } from "@/lib/employee-shift";
 import { LIVE_REQUEST_STATUSES } from "@/lib/attendance-live-requests";
+import { getLatePenaltySettings, getLateSummaries, type LateSummary } from "@/lib/late-penalty";
 
 export interface AnnualLeavePolicyValues {
   baseDays: number;
@@ -266,24 +267,123 @@ export async function getGrantedDaysForEmployee(
   return computeGrantedDays(emp.hiredAt, year, new Date(), policy);
 }
 
+// 잔여 연차 계산식 — 잔여를 내는 곳(getRemainingDays, listEmployeeLeaveBalances)이 모두 이것 하나를 쓴다.
+// 잔여 = 부여 − 도입 전 사용 − 시스템 사용 − 지각 차감 (마이너스 그대로)
+export function remainingOf(v: {
+  granted: number;
+  initialUsed: number;
+  systemUsed: number;
+  latePenalty: number;
+}): number {
+  return v.granted - v.initialUsed - v.systemUsed - v.latePenalty;
+}
+
 // 특정 직원·연도의 잔여 연차 계산.
-// 잔여 = 부여 - 도입전사용(initial_used_days) - 시스템사용.
+// 잔여 = 부여 - 도입전사용(initial_used_days) - 시스템사용 - 지각 차감(lib/late-penalty).
 export async function getRemainingDays(
   employeeId: number,
   year: number
-): Promise<{ granted: number; initialUsed: number; systemUsed: number; remaining: number }> {
+): Promise<{
+  granted: number;
+  initialUsed: number;
+  systemUsed: number;
+  latePenalty: number;
+  remaining: number;
+}> {
   const grant = await prisma.annualLeaveGrant.findUnique({
     where: { employeeId_year: { employeeId, year } },
   });
   const granted = await getGrantedDaysForEmployee(employeeId, year);
   const initialUsed = grant ? Number(grant.initialUsedDays) : 0;
   const systemUsed = await computeSystemUsedDays(employeeId, year);
+  const late = (await getLateSummaries([employeeId], year)).get(employeeId)!;
+  const latePenalty = late.totalDays;
   return {
     granted,
     initialUsed,
     systemUsed,
-    remaining: granted - initialUsed - systemUsed,
+    latePenalty,
+    remaining: remainingOf({ granted, initialUsed, systemUsed, latePenalty }),
   };
+}
+
+export interface EmployeeLeaveBalance {
+  employeeId: number;
+  name: string;
+  employeeNo: string | null;
+  departmentName: string | null;
+  positionName: string | null;
+  hiredAt: string | null;
+  grantedDays: number;
+  autoGrantedDays: number;
+  initialUsedDays: number;
+  systemUsedDays: number;
+  latePenaltyDays: number;
+  remainingDays: number;
+  pendingDays: number;
+  availableDays: number;
+  hasGrantRow: boolean;
+}
+
+// 재직자 전체(인사 전용 제외)의 연도별 연차 잔액 — 연차 관리(grants)·지각 현황이 같이 쓴다.
+// 지각 차감은 직원 전체를 한 번에 읽는다(getLateSummaries). late 는 같은 계산의 지각 현황.
+export async function listEmployeeLeaveBalances(
+  year: number
+): Promise<{ rows: EmployeeLeaveBalance[]; late: Map<number, LateSummary> }> {
+  const asOf = new Date(); // 자동계산 기준일 = 오늘
+  const policy = await getPolicy();
+  const employees = await prisma.employee.findMany({
+    where: { isActive: true, isHrOnly: false },
+    select: {
+      id: true, name: true, employeeNo: true, hiredAt: true,
+      department: { select: { name: true } },
+      position: { select: { name: true } },
+    },
+    orderBy: [{ position: { sortOrder: "asc" } }, { name: "asc" }],
+  });
+  const grants = await prisma.annualLeaveGrant.findMany({ where: { year } });
+  const grantMap = new Map(grants.map((g) => [g.employeeId, g]));
+  const late = await getLateSummaries(
+    employees.map((e) => e.id),
+    year,
+    await getLatePenaltySettings()
+  );
+
+  const rows: EmployeeLeaveBalance[] = [];
+  for (const e of employees) {
+    const grant = grantMap.get(e.id);
+    const autoGranted = e.hiredAt ? computeGrantedDays(e.hiredAt, year, asOf, policy) : 0;
+    const grantedDays = grant ? Number(grant.grantedDays) : autoGranted;
+    const initialUsedDays = grant ? Number(grant.initialUsedDays) : 0;
+    const systemUsedDays = await computeSystemUsedDays(e.id, year);
+    const latePenaltyDays = late.get(e.id)?.totalDays ?? 0;
+    const remainingDays = remainingOf({
+      granted: grantedDays,
+      initialUsed: initialUsedDays,
+      systemUsed: systemUsedDays,
+      latePenalty: latePenaltyDays,
+    });
+    // 결재 대기(그 연도 안 날짜만) — 신청 가능 = 잔여 − 결재 대기 (신청 검사와 같은 기준)
+    const pendingDays = await computePendingLeaveDays(e.id, year);
+    rows.push({
+      employeeId: e.id,
+      name: e.name,
+      employeeNo: e.employeeNo,
+      departmentName: e.department?.name ?? null,
+      positionName: e.position?.name ?? null,
+      hiredAt: e.hiredAt ? e.hiredAt.toISOString().split("T")[0] : null,
+      grantedDays,
+      autoGrantedDays: autoGranted,
+      initialUsedDays,
+      systemUsedDays,
+      latePenaltyDays,
+      remainingDays,
+      pendingDays,
+      availableDays: remainingDays - pendingDays,
+      hasGrantRow: !!grant,
+    });
+  }
+  return { rows, late };
 }
 
 // 연차 차감 신청 1건의 차감량(본인 근무일 × 차감계수)만. checkLeaveRequest 와 같은 근무일 판정.
@@ -305,8 +405,9 @@ export interface LeaveYearCheck {
   amount: number;         // 이번 신청 중 그 연도 날짜의 차감량
   granted: number;
   used: number;           // 도입 전 사용 + 시스템 사용
+  latePenalty: number;    // 지각 차감 (lib/late-penalty)
   pending: number;        // 결재 대기 (검사 대상 신청 자신 제외)
-  remaining: number;      // 부여 − 도입 전 사용 − 사용
+  remaining: number;      // 부여 − 도입 전 사용 − 사용 − 지각 차감
   available: number;      // 잔여 − 대기 (= 신청 가능)
   availableAfter: number; // 신청 가능 − 이번 차감량
 }
@@ -349,7 +450,7 @@ export async function checkLeaveRequest(
     const days = countWorkDays(isWorkDay, employeeId, s, e);
     workDays += days;
     const amount = days * deductPerDay;
-    const { granted, initialUsed, systemUsed, remaining } = await getRemainingDays(employeeId, y);
+    const { granted, initialUsed, systemUsed, latePenalty, remaining } = await getRemainingDays(employeeId, y);
     const pending = await computePendingLeaveDays(employeeId, y, opts.excludeRequestId);
     const available = remaining - pending;
     years.push({
@@ -357,6 +458,7 @@ export async function checkLeaveRequest(
       amount,
       granted,
       used: initialUsed + systemUsed,
+      latePenalty,
       pending,
       remaining,
       available,

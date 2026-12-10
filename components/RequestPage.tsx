@@ -184,6 +184,7 @@ export default function RequestPage() {
   // 본인 연차 현황 (전체/사용/잔여)
   const [leaveInfo, setLeaveInfo] = useState<{
     granted: number; used: number; remaining: number; pending?: number; mapped: boolean;
+    latePenalty?: number; // 지각 차감 (remaining 에 이미 반영)
   } | null>(null);
 
   // 신청 폼 연차 차감 미리보기 (선택 항목·기간 기준, 서버 재계산)
@@ -951,10 +952,16 @@ export default function RequestPage() {
               <Wallet size={18} className="text-emerald-600" />
             </div>
             <p className="text-xs text-gray-500">잔여 연차</p>
-            <p className="text-2xl font-bold text-emerald-700 mt-0.5">
+            {/* 잔여 = 지각 차감까지 반영된 값, 0보다 작으면 빨간색 */}
+            <p className={`text-2xl font-bold mt-0.5 ${leaveInfo.remaining < 0 ? "text-rose-600" : "text-emerald-700"}`}>
               {leaveInfo.remaining.toFixed(leaveInfo.remaining % 1 === 0 ? 0 : 1)}
-              <span className="text-sm font-medium text-emerald-400 ml-1">일</span>
+              <span className={`text-sm font-medium ml-1 ${leaveInfo.remaining < 0 ? "text-rose-400" : "text-emerald-400"}`}>일</span>
             </p>
+            {!!leaveInfo.latePenalty && leaveInfo.latePenalty > 0 && (
+              <p className="text-[11px] text-amber-700 mt-0.5">
+                지각 차감 −{fmtDays(leaveInfo.latePenalty)}일 반영
+              </p>
+            )}
             {!!leaveInfo.pending && leaveInfo.pending > 0 && (
               <p className="text-[11px] text-amber-600 mt-0.5">
                 결재 대기 {fmtDays(leaveInfo.pending)}일

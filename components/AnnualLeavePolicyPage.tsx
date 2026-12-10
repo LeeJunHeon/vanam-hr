@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Loader2, CalendarDays, Save } from "lucide-react";
+import LatePenaltySettingsSection from "@/components/LatePenaltySettingsSection";
 
 interface PolicyForm {
   baseDays: number;
@@ -268,6 +269,9 @@ export default function AnnualLeavePolicyPage() {
               저장
             </button>
           </div>
+
+          {/* 지각 차감 — 설정은 policy_settings(late_penalty_*), 저장은 따로 */}
+          <LatePenaltySettingsSection />
         </>
       )}
     </div>

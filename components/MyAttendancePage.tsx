@@ -16,6 +16,7 @@ import { summarizeDays } from "@/lib/attendance-summary";
 import { useCurrentEmployee } from "@/lib/useCurrentEmployee";
 import AttendanceCalendarView from "@/components/AttendanceCalendarView";
 import MyShiftModal from "@/components/MyShiftModal";
+import MyLateCard from "@/components/MyLateCard";
 
 // 내 근태 화면용 요약 카드 fetch 결과 타입
 // 캘린더 렌더는 AttendanceCalendarView가 담당하므로 여기서는 상단 4개 카드 통계 계산용으로만 사용한다.
@@ -243,6 +244,9 @@ export default function MyAttendancePage() {
               dynamicColor={getStatusColor("absent")}
             />
           </div>
+
+          {/* 올해 지각 — 월 이동과 무관하게 올해 기준, 누르면 날짜별 내역 */}
+          <MyLateCard />
 
           {loading && (
             <div className="flex items-center justify-center h-8">

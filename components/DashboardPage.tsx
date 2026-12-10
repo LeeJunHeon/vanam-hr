@@ -25,6 +25,7 @@ import {
 import { useCurrentEmployee } from "@/lib/useCurrentEmployee";
 import type { PageId } from "@/components/Sidebar";
 import DatePicker from "@/components/DatePicker";
+import MyLateCard from "@/components/MyLateCard";
 import { todayYmd } from "@/lib/dateUtils";
 
 // ============================================
@@ -861,6 +862,9 @@ function MyDashboard({
       </div>
 
       <PresenceCard refreshKey={refreshKey} />
+
+      {/* 올해 지각 — 기간 선택과 무관하게 올해 기준 */}
+      <MyLateCard refreshKey={refreshKey} />
 
       {loading ? (
         <div className="flex items-center justify-center h-64">

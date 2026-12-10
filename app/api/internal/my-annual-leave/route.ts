@@ -15,10 +15,11 @@ export async function GET(request: NextRequest) {
   const year = Number(new URL(request.url).searchParams.get("year")) || new Date().getFullYear();
 
   if (!Number.isInteger(identity.employeeId)) {
-    return NextResponse.json({ mapped: false, email: auth.actingEmail, year, granted: 0, used: 0, remaining: 0, pending: 0, available: 0 });
+    return NextResponse.json({ mapped: false, email: auth.actingEmail, year, granted: 0, used: 0, remaining: 0, pending: 0, latePenalty: 0, available: 0 });
   }
 
-  const { granted, initialUsed, systemUsed, remaining } = await getRemainingDays(
+  // remaining 은 지각 차감(latePenalty)을 뺀 값
+  const { granted, initialUsed, systemUsed, latePenalty, remaining } = await getRemainingDays(
     identity.employeeId as number, year
   );
   // 결재 대기 연차(그 연도 안 날짜만) — 신청 가능 = 잔여 − 결재 대기
@@ -32,6 +33,7 @@ export async function GET(request: NextRequest) {
     used: initialUsed + systemUsed,
     remaining,
     pending,
+    latePenalty,
     // 신청 가능 = 잔여 − 결재 대기 (신청 검사와 같은 기준)
     available: remaining - pending,
   });

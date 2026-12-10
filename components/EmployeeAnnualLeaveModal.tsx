@@ -11,6 +11,7 @@ interface GrantInfo {
   autoGrantedDays: number;
   initialUsedDays: number;
   systemUsedDays: number;
+  latePenaltyDays?: number; // 지각 차감 (잔여에 이미 반영)
   remainingDays: number;
   pendingDays?: number;
   availableDays?: number;
@@ -75,7 +76,7 @@ export default function EmployeeAnnualLeaveModal({
     const g = grantedInput === "" ? 0 : Number(grantedInput);
     const iu = initialUsedInput === "" ? 0 : Number(initialUsedInput);
     if (!Number.isFinite(g) || !Number.isFinite(iu)) return info.remainingDays;
-    return g - iu - info.systemUsedDays;
+    return g - iu - info.systemUsedDays - (info.latePenaltyDays ?? 0);
   })();
 
   const handleSave = async () => {
@@ -157,7 +158,9 @@ export default function EmployeeAnnualLeaveModal({
               </div>
               <div className="bg-emerald-50 rounded-xl px-3 py-2 text-center">
                 <div className="text-xs text-gray-500">잔여</div>
-                <div className="text-lg font-bold text-emerald-700">{info.remainingDays.toFixed(1)}</div>
+                <div className={`text-lg font-bold ${info.remainingDays < 0 ? "text-rose-600" : "text-emerald-700"}`}>
+                  {info.remainingDays.toFixed(1)}
+                </div>
               </div>
             </div>
             {/* 결재 대기가 있으면 RequestPage 연차 카드와 같은 문구 */}
@@ -178,6 +181,12 @@ export default function EmployeeAnnualLeaveModal({
                 <span>시스템 사용(승인 연차/반차)</span>
                 <span>{info.systemUsedDays.toFixed(1)}일</span>
               </div>
+              {!!info.latePenaltyDays && info.latePenaltyDays > 0 && (
+                <div className="flex justify-between text-amber-700">
+                  <span>지각 차감</span>
+                  <span>{info.latePenaltyDays.toFixed(1)}일</span>
+                </div>
+              )}
               <div className="flex justify-between font-medium text-gray-700 pt-1 border-t border-gray-200">
                 <span>자동계산 부여값(참고)</span>
                 <span>{info.autoGrantedDays}일</span>

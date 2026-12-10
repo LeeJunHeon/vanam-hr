@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Loader2, Search, ChevronDown, ChevronRight } from "lucide-react";
+import LateStatusPanel from "@/components/LateStatusPanel";
+import { fmtLateMinutes } from "@/lib/late-penalty-format";
 
 // GET /api/annual-leave/grants 의 employees 배열 원소
 interface GrantRow {
@@ -15,6 +17,7 @@ interface GrantRow {
   autoGrantedDays: number;
   initialUsedDays: number;
   systemUsedDays: number;
+  latePenaltyDays?: number; // 지각 차감 (잔여·신청 가능에 이미 반영)
   remainingDays: number;
   pendingDays?: number;
   availableDays?: number;
@@ -33,6 +36,14 @@ interface DetailResp {
   year: number;
   totalUsed: number;
   items: DetailItem[];
+  // 지각 차감 항목 — 차감이 0보다 클 때만 (totalUsed 에는 들지 않음)
+  latePenalty?: {
+    days: number;
+    countDays: number;
+    minutesDays: number;
+    targetCount: number;
+    targetMinutes: number;
+  } | null;
 }
 
 // HR 시스템 도입 연도. 이 이전 연도는 데이터가 없어 연도 선택에 노출하지 않는다.
@@ -68,8 +79,11 @@ function StatChip({
   );
 }
 
+type ViewTab = "leave" | "late";
+
 export default function AnnualLeavePage() {
   const thisYear = new Date().getFullYear();
+  const [view, setView] = useState<ViewTab>("leave");
   const [year, setYear] = useState<number>(thisYear);
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState<GrantRow[]>([]);
@@ -187,8 +201,27 @@ export default function AnnualLeavePage() {
         </div>
       </div>
 
-      {/* 목록 */}
-      {loading ? (
+      {/* 연차 현황 | 지각 현황 (연도 선택·검색은 공용) */}
+      <div className="bg-white rounded-2xl border border-gray-100 p-2 flex gap-1">
+        {([
+          { id: "leave", label: "연차 현황" },
+          { id: "late", label: "지각 현황" },
+        ] as { id: ViewTab; label: string }[]).map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setView(t.id)}
+            className={`flex-1 px-3 py-2 text-sm rounded-xl transition-colors ${
+              view === t.id ? "bg-blue-600 text-white font-semibold" : "text-gray-700 hover:bg-gray-100"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {view === "late" ? (
+        <LateStatusPanel year={year} search={search} />
+      ) : /* 목록 */ loading ? (
         <div className="flex items-center justify-center h-32">
           <Loader2 size={24} className="animate-spin text-blue-500" />
           <span className="ml-2 text-sm text-gray-500">로딩 중...</span>
@@ -247,10 +280,19 @@ export default function AnnualLeavePage() {
                       bg="bg-gray-50"
                       color="text-gray-700"
                     />
+                    {!!r.latePenaltyDays && r.latePenaltyDays > 0 && (
+                      <StatChip
+                        label="지각 차감"
+                        value={`−${fmtNum(r.latePenaltyDays)}일`}
+                        bg="bg-amber-50"
+                        color="text-amber-700"
+                      />
+                    )}
+                    {/* 잔여 = 지각 차감까지 반영된 값, 0보다 작으면 빨간색 */}
                     <StatChip
                       label="잔여"
                       value={fmtNum(r.remainingDays)}
-                      bg="bg-emerald-50"
+                      bg={r.remainingDays < 0 ? "bg-rose-50" : "bg-emerald-50"}
                       color={
                         r.remainingDays < 0 ? "text-rose-600" : "text-emerald-700"
                       }
@@ -307,11 +349,32 @@ export default function AnnualLeavePage() {
                               </div>
                             ))
                           : detail &&
-                            r.initialUsedDays === 0 && (
+                            r.initialUsedDays === 0 &&
+                            !detail.latePenalty && (
                               <div className="text-sm text-gray-400 text-center py-3">
                                 사용 내역 없음
                               </div>
                             )}
+
+                        {/* 지각 차감 — 휴가 사용과 따로 한 줄 */}
+                        {detail?.latePenalty && (
+                          <div className="flex items-center justify-between gap-3 text-sm bg-amber-50/60 rounded-lg border border-amber-100 px-3 py-2">
+                            <div className="min-w-0">
+                              <div className="text-gray-700">지각 차감</div>
+                              <div className="text-xs text-gray-400 truncate">
+                                차감 대상 지각 {detail.latePenalty.targetCount}회 ·{" "}
+                                {fmtLateMinutes(detail.latePenalty.targetMinutes)}
+                                {detail.latePenalty.countDays > 0 &&
+                                  ` · 횟수 ${fmtNum(detail.latePenalty.countDays)}일`}
+                                {detail.latePenalty.minutesDays > 0 &&
+                                  ` · 시간 ${fmtNum(detail.latePenalty.minutesDays)}일`}
+                              </div>
+                            </div>
+                            <span className="font-medium text-amber-700 shrink-0">
+                              차감 {fmtNum(detail.latePenalty.days)}일
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

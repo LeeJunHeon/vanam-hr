@@ -17,13 +17,16 @@ export async function GET(request: NextRequest) {
       used: 0,
       remaining: 0,
       pending: 0,
+      latePenalty: 0,
+      available: 0,
     });
   }
 
   const { searchParams } = new URL(request.url);
   const year = Number(searchParams.get("year")) || new Date().getFullYear();
 
-  const { granted, initialUsed, systemUsed, remaining } = await getRemainingDays(
+  // remaining 은 지각 차감(latePenalty)을 뺀 값
+  const { granted, initialUsed, systemUsed, latePenalty, remaining } = await getRemainingDays(
     employeeId as number,
     year
   );
@@ -38,5 +41,8 @@ export async function GET(request: NextRequest) {
     used: initialUsed + systemUsed,
     remaining,
     pending,
+    latePenalty,
+    // 신청 가능 = 잔여 − 결재 대기 (신청 검사와 같은 기준)
+    available: remaining - pending,
   });
 }
