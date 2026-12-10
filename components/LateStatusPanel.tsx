@@ -216,28 +216,49 @@ export default function LateStatusPanel({ year, search }: { year: number; search
                       </div>
                     </div>
                   </div>
-                  <div className="grid grid-cols-5 gap-3 text-right shrink-0 text-sm">
+                  {/* 칸 폭 고정 — 줄마다 같은 칸이 같은 세로선에 오게 (모바일은 균등 3칸) */}
+                  <div
+                    className={
+                      settings.enabled
+                        ? "grid w-full grid-cols-3 gap-3 text-right text-sm sm:w-auto sm:shrink-0 sm:grid-cols-[4rem_7rem_9rem_4rem_5rem]"
+                        : "grid w-full grid-cols-3 gap-3 text-right text-sm sm:w-auto sm:shrink-0 sm:grid-cols-[4rem_7rem_5rem]"
+                    }
+                  >
                     <div>
                       <div className="text-[10px] text-gray-400">지각</div>
-                      <div className="font-semibold text-gray-800">{r.lateCount}회</div>
+                      <div className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{r.lateCount}회</div>
                     </div>
                     <div>
                       <div className="text-[10px] text-gray-400">누적</div>
-                      <div className="font-semibold text-gray-800 whitespace-nowrap">{fmtLateMinutes(r.lateMinutes)}</div>
+                      <div className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{fmtLateMinutes(r.lateMinutes)}</div>
                     </div>
-                    <div>
-                      <div className="text-[10px] text-gray-400">다음 차감까지</div>
-                      <div className="text-gray-600 whitespace-nowrap">{settings.enabled ? nextLabel(r) || "-" : ""}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-gray-400">차감</div>
-                      <div className={r.penaltyDays > 0 ? "font-semibold text-amber-700" : "text-gray-400"}>
-                        {fmtPenaltyDays(r.penaltyDays)}일
-                      </div>
-                    </div>
+                    {settings.enabled && (
+                      <>
+                        <div>
+                          <div className="text-[10px] text-gray-400">다음 차감까지</div>
+                          <div className="text-gray-600 tabular-nums sm:whitespace-nowrap">{nextLabel(r) || "-"}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-gray-400">차감</div>
+                          <div
+                            className={
+                              r.penaltyDays > 0
+                                ? "font-semibold text-amber-700 tabular-nums whitespace-nowrap"
+                                : "text-gray-400 tabular-nums whitespace-nowrap"
+                            }
+                          >
+                            {fmtPenaltyDays(r.penaltyDays)}일
+                          </div>
+                        </div>
+                      </>
+                    )}
                     <div>
                       <div className="text-[10px] text-gray-400">잔여 연차</div>
-                      <div className={`font-semibold ${r.remainingDays < 0 ? "text-rose-600" : "text-emerald-700"}`}>
+                      <div
+                        className={`font-semibold tabular-nums whitespace-nowrap ${
+                          r.remainingDays < 0 ? "text-rose-600" : "text-emerald-700"
+                        }`}
+                      >
                         {fmtPenaltyDays(r.remainingDays)}일
                       </div>
                     </div>
