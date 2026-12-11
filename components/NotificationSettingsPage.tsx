@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Loader2, Bell } from "lucide-react";
 
-// 알림 종류 정의 (정책 키 prefix ↔ 라벨). 정책 키 notify_{type}_{app|email|push} (17종 × 앱/이메일/푸시, 행이 없으면 PUT 이 만든다).
+// 알림 종류 정의 (정책 키 prefix ↔ 라벨). 정책 키 notify_{type}_{app|email|push} (18종 × 앱/이메일/푸시, 행이 없으면 PUT 이 만든다).
 const NOTIFY_TYPES: { type: string; label: string; desc: string; channels: ("app" | "email" | "push")[] }[] = [
   { type: "approval_request", label: "새 결재 요청", desc: "휴가/근태 신청 시 결재자에게", channels: ["app", "email", "push"] },
   { type: "trip_request", label: "새 외근 결재 요청", desc: "외근 참여(결재 필요) 시 부서 결재자에게", channels: ["app", "email", "push"] },
@@ -22,9 +22,109 @@ const NOTIFY_TYPES: { type: string; label: string; desc: string; channels: ("app
   { type: "perf_open", label: "성과 회차 등록", desc: "성과 제출 회차가 만들어지거나 대상자로 추가되면 본인에게", channels: ["app", "email", "push"] },
   { type: "request_retime", label: "근태 신청 시각 변경", desc: "관리자가 내 승인된 반차 등의 시각을 바꾸면", channels: ["app", "email", "push"] },
   { type: "leave_negative", label: "연차 마이너스", desc: "지각 차감으로 잔여 연차가 0 미만이 되면 본인과 지정한 사람에게", channels: ["app", "email", "push"] },
+  { type: "late_watch", label: "직원 지각 알림", desc: "직원의 지각이 기록되면 지정한 사람에게 (다음 근무일)", channels: ["app", "email", "push"] },
 ];
 
 type FlagMap = Record<string, boolean>; // key(notify_xxx_app) → bool
+
+interface EmployeeOption {
+  id: number;
+  name: string;
+  departmentName: string | null;
+}
+
+// 직원 지각 알림 받을 사람 — GET/PUT /api/policy/late-watch (lib/late-watch). 고르면 바로 저장.
+// 값: 직원 id 문자열, "" = 지정 안 함(보내지 않음)
+async function loadLateWatch(): Promise<{ value: string; employees: EmployeeOption[] }> {
+  const [cur, emps] = await Promise.all([
+    fetch("/api/policy/late-watch")
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetch("/api/employees?includeInactive=false")
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => []),
+  ]);
+  const list: { id: number; name: string; departmentName: string | null; isActive?: boolean }[] = Array.isArray(emps) ? emps : [];
+  return {
+    value: cur?.employeeId && cur?.isActive ? String(cur.employeeId) : "",
+    employees: list
+      .filter((e) => e.isActive !== false)
+      .map((e) => ({ id: e.id, name: e.name, departmentName: e.departmentName ?? null })),
+  };
+}
+
+function LateWatchSection({ showToast }: { showToast: (msg: string) => void }) {
+  const [value, setValue] = useState("");
+  const [employees, setEmployees] = useState<EmployeeOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const r = await loadLateWatch();
+      if (!alive) return;
+      setValue(r.value);
+      setEmployees(r.employees);
+      setLoading(false);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const change = async (next: string) => {
+    const prev = value;
+    setValue(next);
+    setSaving(true);
+    try {
+      const res = await fetch("/api/policy/late-watch", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ employeeId: next === "" ? null : Number(next) }),
+      });
+      if (res.ok) {
+        showToast(next === "" ? "지정 해제됨" : "저장되었습니다.");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setValue(prev);
+        showToast(err.error ?? "저장 실패");
+      }
+    } catch {
+      setValue(prev);
+      showToast("네트워크 오류");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="bg-white rounded-2xl border border-gray-100 px-5 py-4">
+      <label className="block text-sm font-medium text-gray-900">직원 지각 알림 받을 사람</label>
+      <p className="text-xs text-gray-400 mt-0.5 mb-2">
+        직원의 지각이 기록되면 다음 근무일에 본인의 근태 확인 요청과 함께 이 사람에게도 알립니다. 지정하지 않으면 보내지 않습니다.
+      </p>
+      {loading ? (
+        <Loader2 className="animate-spin text-gray-400" size={18} />
+      ) : (
+        <select
+          value={value}
+          disabled={saving}
+          onChange={(e) => change(e.target.value)}
+          className="w-full sm:w-80 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 disabled:opacity-50"
+        >
+          <option value="">지정 안 함</option>
+          {employees.map((e) => (
+            <option key={e.id} value={String(e.id)}>
+              {e.name}
+              {e.departmentName ? ` · ${e.departmentName}` : ""}
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
+  );
+}
 
 export default function NotificationSettingsPage() {
   const [flags, setFlags] = useState<FlagMap>({});
@@ -133,6 +233,8 @@ export default function NotificationSettingsPage() {
       <div className="bg-blue-50 border border-blue-200 rounded-2xl px-4 py-3 text-sm text-blue-800">
         <strong>안내:</strong> 이 설정은 회사 전체에 공통 적용됩니다. 이메일은 SMTP가 설정된 경우에만 발송되며, 푸시는 VanaM 포털 PWA에서 알림을 허용한 기기에만 전송됩니다.
       </div>
+
+      <LateWatchSection showToast={showToast} />
 
       {loading ? (
         <div className="flex items-center justify-center py-20 text-gray-400">

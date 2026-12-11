@@ -139,6 +139,67 @@ def leave_negative_sweep_slot(now_kst: datetime):
     return (now_kst.date(), now_kst.hour)
 
 
+# 직원 지각 알림(late_watch) — 받을 사람 설정 키(hr.policy_settings, 값 = 직원 id, 빈 값/행 없음 = 지정 안 함)
+LATE_WATCH_POLICY_KEY = "late_watch_employee_id"
+LATE_WATCH_LINK_PAGE = "attendance-overview"  # 관리자 전체 근태 조회 (lib/menus.ts)
+WEEKDAY_KR = ["월", "화", "수", "목", "금", "토", "일"]
+
+
+def parse_late_watch_employee_id(raw) -> Optional[int]:
+    """설정값 해석 — 양의 정수 문자열만 직원 id, 그 밖(None·빈 값·깨진 값)은 None(지정 안 함)."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s.isdigit():
+        return None
+    n = int(s)
+    return n if n > 0 else None
+
+
+def late_watch_recipient(watcher_id, watcher_active: bool, employee_id: int, keys) -> Optional[int]:
+    """직원 지각 알림을 받을 사람 id — 보내지 않으면 None.
+    - 평가 키에 지각(late)이 있을 때만 (결근만·조퇴만은 안 보냄, 지각+조퇴는 보냄)
+    - 지정 안 함·비활성(퇴사)·지각한 본인이면 안 보냄"""
+    if watcher_id is None or not watcher_active:
+        return None
+    if watcher_id == employee_id:
+        return None
+    if "late" not in keys:
+        return None
+    return watcher_id
+
+
+def fmt_late_duration(minutes: int) -> str:
+    """지각 시간 표기 — 17분 / 2시간 / 2시간 4분."""
+    h, m = divmod(int(minutes), 60)
+    if h and m:
+        return f"{h}시간 {m}분"
+    if h:
+        return f"{h}시간"
+    return f"{m}분"
+
+
+def late_watch_body(name, work_date, check_in, late_minutes) -> str:
+    """직원 지각 알림 본문.
+    예: "홍길동 님의 2026-12-01(화) 근태가 '지각'으로 기록되었습니다. 출근 09:17 (17분 지각)"
+    출근 시각이 없으면 출근 부분을, late_minutes 가 NULL(또는 0 이하)이면 지각 시간 부분을 뺀다."""
+    try:
+        wd_str = f"{work_date.strftime('%Y-%m-%d')}({WEEKDAY_KR[work_date.weekday()]})"
+    except Exception:
+        wd_str = str(work_date)
+    body = f"{name} 님의 {wd_str} 근태가 '지각'으로 기록되었습니다."
+    tail = []
+    if check_in is not None:
+        ci = check_in.astimezone(KST) if check_in.tzinfo else check_in
+        tail.append(f"출근 {ci.strftime('%H:%M')}")
+    if late_minutes is not None and late_minutes > 0:
+        dur = fmt_late_duration(late_minutes)
+        tail.append(f"({dur} 지각)" if tail else f"{dur} 지각")
+    if tail:
+        body += " " + " ".join(tail)
+    return body
+
+
 # 수동 정정 행에서 구분(category)을 맞출 신청 카테고리 type (근태 정정 'correction' 제외)
 MANUAL_ROW_CATEGORY_TYPES = LEAVE_WORK_TYPES
 
@@ -1254,6 +1315,8 @@ class Aggregator:
             return
 
         now_kst = now.astimezone(KST)
+        # 직원 지각 알림 받을 사람 — 사이클마다 다시 읽어 설정 변경이 바로 반영된다
+        watcher_id, watcher_active = self._load_late_watch()
         status_kr = {"absent": "결근", "late": "지각", "early_leave": "조퇴"}
         weekday_kr = ["월", "화", "수", "목", "금", "토", "일"]
 
@@ -1324,6 +1387,32 @@ class Aggregator:
                 f"  [attn-alert] 알림 발송 (emp={emp_id}, name={name}, "
                 f"work_date={work_date}, status={status})"
             )
+
+            # 직원 지각 알림 — 같은 로그 기록에 묶여 직원·날짜당 한 번. 실패해도 본인 알림·루프에 영향 없음.
+            target = late_watch_recipient(watcher_id, watcher_active, emp_id, keys)
+            if target is not None:
+                try:
+                    self._notify(
+                        [target], "late_watch", "직원 지각 알림",
+                        late_watch_body(name, work_date, p.get("check_in"), p.get("late_minutes")),
+                        LATE_WATCH_LINK_PAGE,
+                    )
+                    self.logger.info(
+                        f"  [late-watch] 알림 발송 (emp={emp_id}, to={target}, work_date={work_date})"
+                    )
+                except Exception as e:
+                    self.logger.error(f"  [late-watch] 알림 실패 (emp={emp_id}, to={target}): {e}")
+
+    def _load_late_watch(self):
+        """직원 지각 알림 받을 사람 (id, 재직 여부). 지정 안 함·조회 실패면 (None, False)."""
+        try:
+            watcher_id = parse_late_watch_employee_id(self.db.get_policy(LATE_WATCH_POLICY_KEY))
+            if watcher_id is None:
+                return None, False
+            return watcher_id, self.db.is_active_employee(watcher_id)
+        except Exception as e:
+            self.logger.error(f"  [late-watch] 설정 조회 실패: {e}")
+            return None, False
 
     def _check_no_show_alert(self, emp: dict, today, holiday_name, now: datetime) -> None:
         """당일 출근 미감지(no-show) 알림 — 오늘 work_date 기준.

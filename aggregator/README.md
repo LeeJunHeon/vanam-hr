@@ -19,11 +19,13 @@
   · P 전에 나감 → 전날 퇴근 = 나간 시각, 그날은 나간 뒤 기록으로 계산 / P 까지 안 나감 → 전날 퇴근 = 그날 출근 = P
   · P 없음(공휴일·휴무·미배정·종일 휴가 등) → 04:00 에서 나눔 / 아직 모름 → 판단 보류(그날 출퇴근 없음, 전날 퇴근 비움)
 - 판단 보류 중인 직원에게는 출근 전 알림·출근 미감지 알림을 보내지 않음
+- 직원 지각 알림(late_watch): 본인에게 "근태 확인 요청"을 보낼 때 지각이 들어 있으면 `policy_settings.late_watch_employee_id` 로 지정한 사람에게도 한 번 보냄(지정 안 함·퇴사·본인이면 안 보냄)
 
 ## 테스트
 - aggregator 하루 계산 테스트(가짜 DB): `python tests/aggregator/test_day_presence.py` (프로젝트 루트에서)
 - 기존 지각 행 지각 분 채우기 테스트: `python tests/aggregator/test_late_minutes.py` (프로젝트 루트에서)
 - 잔여 연차 마이너스 알림 스윕 시각 게이트 테스트: `python tests/aggregator/test_leave_negative_gate.py` (프로젝트 루트에서)
+- 직원 지각 알림 판단 테스트: `python tests/aggregator/test_late_watch.py` (프로젝트 루트에서)
 - 웹과 같아야 하는 규칙(day_rules.py)을 바꾸면 `npm run parity`
 
 ## 로컬 실행

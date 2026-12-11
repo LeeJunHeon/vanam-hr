@@ -246,7 +246,8 @@ class Database:
           둘 다 NULL 인 옛 행은 auto_status (absent/late/early_leave).
         - daily_attendance_alert_log에 (employee_id, work_date)가 이미 있으면 제외.
 
-        반환: [{id, name, email, work_date(date), auto_status, is_late, is_early_leave, check_out}, ...]
+        반환: [{id, name, email, work_date(date), auto_status, is_late, is_early_leave, check_out,
+               check_in, late_minutes}, ...]  — check_in·late_minutes 는 직원 지각 알림(late_watch) 본문용
         """
         self._ensure_connected()
         with self.conn.cursor(cursor_factory=RealDictCursor) as c:
@@ -254,11 +255,13 @@ class Database:
                 """
                 SELECT e.id, e.name, e.email,
                        sub.work_date, sub.auto_status,
-                       sub.is_late, sub.is_early_leave, sub.check_out
+                       sub.is_late, sub.is_early_leave, sub.check_out,
+                       sub.check_in, sub.late_minutes
                 FROM hr.employees e
                 JOIN LATERAL (
                     SELECT d.work_date, d.auto_status,
-                           d.is_late, d.is_early_leave, d.check_out
+                           d.is_late, d.is_early_leave, d.check_out,
+                           d.check_in, d.late_minutes
                     FROM hr.attendance_daily d
                     WHERE d.employee_id = e.id
                       AND d.auto_status IS NOT NULL
@@ -289,6 +292,16 @@ class Database:
                 """
             )
             return [dict(r) for r in c.fetchall()]
+
+    def is_active_employee(self, employee_id: int) -> bool:
+        """재직(is_active) 직원인지 — 없는 id 면 False."""
+        self._ensure_connected()
+        with self.conn.cursor() as c:
+            c.execute(
+                "SELECT 1 FROM hr.employees WHERE id = %s AND is_active = true",
+                (employee_id,),
+            )
+            return c.fetchone() is not None
 
     def try_log_attendance_alert(
         self,
