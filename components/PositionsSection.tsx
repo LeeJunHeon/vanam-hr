@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import type { ReactNode } from "react";
 import {
   Search,
   Plus,
@@ -28,7 +29,8 @@ const EMPTY_FORM = {
   sortOrder: 0,
 };
 
-export default function PositionsSection() {
+// tabs: 부서/직급 화면(OrgPage)의 탭 — 받으면 액션 줄 왼쪽에 그려 버튼과 한 줄에 둔다(없으면 버튼만 오른쪽).
+export default function PositionsSection({ tabs }: { tabs?: ReactNode } = {}) {
   const [positions, setPositions] = useState<Position[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -193,19 +195,22 @@ export default function PositionsSection() {
         </div>
       )}
 
-      {/* 액션 */}
-      <div className="flex items-center justify-end gap-2">
-        <ExcelButton
-          onClick={handleExportExcel}
-          disabled={!positions || positions.length === 0}
-        />
-        <button
-          onClick={openCreate}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-blue-500 rounded-xl hover:bg-blue-600 shadow-sm"
-        >
-          <Plus size={16} />
-          직급 추가
-        </button>
+      {/* 액션 — 왼쪽 탭(있으면) / 오른쪽 버튼. 좁으면 버튼이 아래 줄로 내려가고 오른쪽에 붙는다(ml-auto) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {tabs}
+        <div className="ml-auto flex items-center gap-2">
+          <ExcelButton
+            onClick={handleExportExcel}
+            disabled={!positions || positions.length === 0}
+          />
+          <button
+            onClick={openCreate}
+            className="flex items-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-blue-500 rounded-xl hover:bg-blue-600 shadow-sm"
+          >
+            <Plus size={16} />
+            직급 추가
+          </button>
+        </div>
       </div>
 
       {/* 등록 / 수정 폼 */}
