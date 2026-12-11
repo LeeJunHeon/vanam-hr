@@ -11,8 +11,9 @@ services:
         NEXT_PUBLIC_BASE_PATH: ${NEXT_PUBLIC_BASE_PATH:-}
     container_name: hr-nextjs
     restart: unless-stopped
+    # 사내망 직접 접속 차단 — 접속은 Caddy(8080)/도메인 경유. NAS 내부 점검용으로만 127.0.0.1 에 연다
     ports:
-      - "3998:3000"
+      - "127.0.0.1:3998:3000"
     environment:
       TZ: Asia/Seoul
       DATABASE_URL: ${DATABASE_URL}
