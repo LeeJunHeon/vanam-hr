@@ -15,7 +15,9 @@
     "test:my-shift": "node --import tsx --experimental-test-module-mocks --test tests/my-shift/effective-date.test.ts tests/my-shift/plan.test.ts",
     "test:late-penalty": "node --import tsx --experimental-test-module-mocks --test tests/late-penalty/late-penalty.test.ts",
     "test:leave-negative": "node --import tsx --experimental-test-module-mocks --test tests/leave-negative/leave-negative.test.ts",
-    "test:late-watch": "node --import tsx --experimental-test-module-mocks --test tests/late-watch/late-watch.test.ts"
+    "test:late-watch": "node --import tsx --experimental-test-module-mocks --test tests/late-watch/late-watch.test.ts",
+    "prebuild": "node tools/api-catalog/generate.mjs",
+    "predev": "node tools/api-catalog/generate.mjs"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.4.2",
