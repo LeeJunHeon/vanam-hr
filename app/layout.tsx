@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { THEME_INIT_SCRIPT } from "@/lib/theme";
+import { ThemeSync } from "@/components/ThemeToggle";
 import Providers from "@/components/Providers";
 import PortalChatLauncher from "@/components/PortalChatLauncher";
 
@@ -22,8 +24,10 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="ko">
+    <html lang="ko" suppressHydrationWarning>
       <head>
+        {/* 화면 테마: 그리기 전에 쿠키(erp-theme)를 읽어 <html data-theme> 을 정한다 */}
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <link
           rel="stylesheet"
           as="style"
@@ -32,6 +36,7 @@ export default function RootLayout({
         />
       </head>
       <body style={{ fontFamily: "'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif" }}>
+        <ThemeSync />
         <Providers>{children}</Providers>
         <PortalChatLauncher />
       </body>

@@ -1,14 +1,16 @@
 @import "tailwindcss";
+/* 다크 모드 색 표 (밝은 화면은 원래 색 그대로) */
+@import "./theme.css";
 
 * {
   box-sizing: border-box;
 }
 
 body {
-  background-color: #f0f2f5;
+  background-color: light-dark(#f0f2f5, #111317);
   font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   font-size: 13px;
-  color: #111827;
+  color: light-dark(#111827, #e8eaed);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -22,9 +24,25 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d1d5db;
+  background: light-dark(#d1d5db, #464c55);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #9ca3af;
+  background: light-dark(#9ca3af, #5a616b);
+}
+
+/* 화면 코드의 style 에 적힌 색: 밝은 화면은 원래 값, 어두운 화면 값은 theme.css 와 같은 규칙 */
+:root {
+  --ui-gray-100: light-dark(#f3f4f6, #262a31);
+  --ui-purple-50: light-dark(#faf5ff, #2c263e);
+  --ui-purple-500: light-dark(#a855f7, #9810fa);
+  --ui-text-blue-500: light-dark(#3b82f6, #51a2ff);
+  --ui-text-cyan-500: light-dark(#06b6d4, #00d3f2);
+  --ui-text-emerald-500: light-dark(#10b981, #00d492);
+  --ui-text-gray-400: light-dark(#9ca3af, #8a919b);
+  --ui-text-gray-600: light-dark(#4b5563, #b4bac2);
+  --ui-text-orange-500: light-dark(#f97316, #ff8904);
+  --ui-text-purple-500: light-dark(#a855f7, #c27aff);
+  --ui-text-purple-600: light-dark(#9333ea, #dab2ff);
+  --ui-text-red-500: light-dark(#ef4444, #ff6467);
 }

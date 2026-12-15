@@ -10,6 +10,7 @@ import {
   Target, TrendingUp, Timer,
 } from "lucide-react";
 import { visibleMenuItems, type MenuItem, type PageId } from "@/lib/menus";
+import ThemeToggle from "@/components/ThemeToggle";
 
 // 메뉴 정의(키·이름·아이콘·그룹·adminOnly)는 lib/menus 한 곳에 둔다 (포털 메뉴 목록 API 와 공용).
 // 기존 import 경로 호환을 위해 PageId·isAdminOnlyPage 를 여기서도 내보낸다.
@@ -105,8 +106,8 @@ export default function Sidebar({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               {/* 포털 lib/portal-apps.ts 와 같은 값(아이콘·iconBgColor·iconColor, 32px 상자·아이콘 16px·strokeWidth 1.8) — 바꿀 때 같이 바꿀 것 */}
-              <div className="w-8 h-8 bg-[#faf5ff] rounded-lg flex items-center justify-center">
-                <Calendar size={16} color="#9333ea" strokeWidth={1.8} />
+              <div className="w-8 h-8 bg-[var(--ui-purple-50)] rounded-lg flex items-center justify-center">
+                <Calendar size={16} style={{ color: "var(--ui-text-purple-600)" }} strokeWidth={1.8} />
               </div>
               <div>
                 <h1 className="text-sm font-bold text-gray-900">인사 관리</h1>
@@ -151,6 +152,9 @@ export default function Sidebar({
             >
               <LogOut size={16} />
             </button>
+          </div>
+          <div className="px-3 pt-1">
+            <ThemeToggle className="w-full" />
           </div>
         </div>
       </aside>
