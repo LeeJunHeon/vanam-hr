@@ -169,7 +169,7 @@ export default function Home() {
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <ThemeToggle compact />
+            <ThemeToggle />
             <NotificationBell
               apiUrl="/api/notifications"
               onNavigate={(linkPage) => {
