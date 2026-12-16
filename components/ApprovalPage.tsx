@@ -326,7 +326,7 @@ export default function ApprovalPage() {
     if (color && color.startsWith("#")) {
       return { backgroundColor: `${color}20`, color };
     }
-    return { backgroundColor: "#f3f4f6", color: "#4b5563" };
+    return { backgroundColor: "var(--ui-gray-100)", color: "var(--ui-text-gray-600)" };
   }
 
   const handleApprove = async (item: ApprovalItem) => {

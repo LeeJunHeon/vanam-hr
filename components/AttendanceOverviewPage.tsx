@@ -229,7 +229,7 @@ function renderActivityInfo(r: RealtimeRow): ReactNode {
         {icon && <span className="shrink-0">{icon}</span>}
         <span
           className="font-medium"
-          style={{ color: r.todayCategoryColor ?? "#a855f7" }}
+          style={{ color: r.todayCategoryColor ?? "var(--ui-text-purple-500)" }}
         >
           {r.todayCategoryName}
         </span>

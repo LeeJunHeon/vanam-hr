@@ -871,7 +871,7 @@ export default function RequestPage() {
         color,
       };
     }
-    return { backgroundColor: "#f3f4f6", color: "#4b5563" };
+    return { backgroundColor: "var(--ui-gray-100)", color: "var(--ui-text-gray-600)" };
   }
 
   // 본인 선택 시에만 신청 가능 (결재선 없음 등은 항목을 고르면 서버 안내로 막는다)

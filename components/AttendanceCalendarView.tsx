@@ -23,15 +23,15 @@ const CATEGORY_ICONS: Record<
   string,
   { icon: string; color: string; label: string }
 > = {
-  ANNUAL: { icon: "🏖️", color: "#3b82f6", label: "휴가" },
+  ANNUAL: { icon: "🏖️", color: "var(--ui-text-blue-500)", label: "휴가" },
   HALF_AM: { icon: "🏖️", color: "#60a5fa", label: "오전반차" },
   HALF_PM: { icon: "🏖️", color: "#60a5fa", label: "오후반차" },
-  SICK: { icon: "🏥", color: "#ef4444", label: "병가" },
-  FAMILY_EVENT: { icon: "🎗️", color: "#a855f7", label: "경조사" },
-  EXTERNAL_WORK: { icon: "🌐", color: "#f97316", label: "출장 및 외근" },
-  BUSINESS_TRIP: { icon: "🌐", color: "#f97316", label: "출장 및 외근" },
-  REMOTE_WORK: { icon: "🏠", color: "#10b981", label: "재택" },
-  ETC: { icon: "📋", color: "#9ca3af", label: "기타" },
+  SICK: { icon: "🏥", color: "var(--ui-text-red-500)", label: "병가" },
+  FAMILY_EVENT: { icon: "🎗️", color: "var(--ui-text-purple-500)", label: "경조사" },
+  EXTERNAL_WORK: { icon: "🌐", color: "var(--ui-text-orange-500)", label: "출장 및 외근" },
+  BUSINESS_TRIP: { icon: "🌐", color: "var(--ui-text-orange-500)", label: "출장 및 외근" },
+  REMOTE_WORK: { icon: "🏠", color: "var(--ui-text-emerald-500)", label: "재택" },
+  ETC: { icon: "📋", color: "var(--ui-text-gray-400)", label: "기타" },
 };
 
 const STATUS_ICONS: Record<
@@ -46,7 +46,7 @@ const STATUS_ICONS: Record<
   absent:      { icon: EVAL_STATUS.absent.icon,      color: EVAL_STATUS.absent.hex,      label: EVAL_STATUS.absent.label },
 };
 
-const CORRECTION_ICON = { icon: "✏️", color: "#06b6d4", label: "정정" };
+const CORRECTION_ICON = { icon: "✏️", color: "var(--ui-text-cyan-500)", label: "정정" };
 
 // Phase 6-2L+ B-4: 공휴일 (Google Calendar 공휴일 캘린더 → DB 캐시)
 export interface CalendarHoliday {

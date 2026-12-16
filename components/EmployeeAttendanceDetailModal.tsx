@@ -164,7 +164,7 @@ function renderProgress(row: DetailRow) {
         <span className="inline-flex items-center gap-1 text-xs font-medium text-purple-700 whitespace-nowrap">
           <span
             className="w-2 h-2 rounded-full"
-            style={{ backgroundColor: row.categoryColor ?? "#a855f7" }}
+            style={{ backgroundColor: row.categoryColor ?? "var(--ui-purple-500)" }}
           />
           {label}
         </span>

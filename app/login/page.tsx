@@ -9,8 +9,8 @@ export default function LoginPage() {
       <div className="bg-white rounded-2xl shadow-lg w-full max-w-sm p-8 space-y-6">
         {/* 로고 — 아이콘·색은 포털 lib/portal-apps.ts 와 같은 값(Calendar·#faf5ff·#9333ea), 바꿀 때 같이 바꿀 것 */}
         <div className="flex flex-col items-center gap-3">
-          <div className="w-14 h-14 bg-[#faf5ff] rounded-2xl flex items-center justify-center">
-            <Calendar size={28} color="#9333ea" strokeWidth={1.8} />
+          <div className="w-14 h-14 bg-[var(--ui-purple-50)] rounded-2xl flex items-center justify-center">
+            <Calendar size={28} style={{ color: "var(--ui-text-purple-600)" }} strokeWidth={1.8} />
           </div>
           <div className="text-center">
             <h1 className="text-xl font-bold text-gray-900">VanaM 인사 관리</h1>
