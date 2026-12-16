@@ -7,6 +7,7 @@ import Sidebar from "@/components/Sidebar";
 import { DEFAULT_PAGE, isAdminOnlyPage, isPageId, type PageId } from "@/lib/menus";
 import { readPageParam, writePageParam, recordMenuUsage } from "@/lib/launcher";
 import NotificationBell from "@/components/NotificationBell";
+import ThemeToggle from "@/components/ThemeToggle";
 import DashboardPage from "@/components/DashboardPage";
 import MyAttendancePage from "@/components/MyAttendancePage";
 import RequestPage from "@/components/RequestPage";
@@ -168,6 +169,7 @@ export default function Home() {
             </span>
           </div>
           <div className="flex items-center gap-2">
+            <ThemeToggle compact />
             <NotificationBell
               apiUrl="/api/notifications"
               onNavigate={(linkPage) => {
