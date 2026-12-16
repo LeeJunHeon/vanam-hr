@@ -94,7 +94,7 @@ export function ThemeSync() {
   return null;
 }
 
-/** 밝게 / 어둡게 / 기기 설정 세 칸 버튼. compact: 아이콘만 (글자는 title·aria-label 로) */
+/** 밝게 / 어둡게 / 기기 설정 세 칸 버튼 (위쪽 막대). 아이콘 + 글자, 좁은 화면(640px 미만)과 compact 는 아이콘만 (글자는 title·aria-label 로) */
 export default function ThemeToggle({ compact = false, className = "" }: { compact?: boolean; className?: string }) {
   // 서버가 그린 첫 화면은 밝게, 화면에서는 <html data-theme> 값 (바뀌면 EVENT 로 다시 읽는다)
   const theme = useSyncExternalStore(subscribeTheme, currentTheme, () => DEFAULT_THEME);
@@ -112,12 +112,12 @@ export default function ThemeToggle({ compact = false, className = "" }: { compa
             aria-label={LABELS[value]}
             title={LABELS[value]}
             onClick={() => applyTheme(value)}
-            className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-[11px] font-medium ${
+            className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${
               active ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"
             }`}
           >
-            <Icon size={13} />
-            {!compact && <span>{LABELS[value]}</span>}
+            <Icon size={14} />
+            {!compact && <span className="hidden sm:inline">{LABELS[value]}</span>}
           </button>
         );
       })}
