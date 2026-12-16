@@ -494,6 +494,13 @@
 .theme-light {
   color-scheme: light;
 }
+/* 테마를 바꾸는 순간(ThemeToggle 이 잠깐 붙인다): 모든 요소가 한 번에 바뀌게 전환 효과를 끈다 */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
 @media print {
   :root,
   [data-theme] {
