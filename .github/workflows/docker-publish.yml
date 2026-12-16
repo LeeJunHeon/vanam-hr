@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # 이미지마다 compose 의 build 설정(context·Dockerfile·빌드 인자)과 똑같이 빌드한다
     strategy:
       fail-fast: false
