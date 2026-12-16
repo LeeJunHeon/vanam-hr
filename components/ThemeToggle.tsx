@@ -24,10 +24,25 @@ function subscribeTheme(onChange: () => void): () => void {
   return () => window.removeEventListener(EVENT, onChange);
 }
 
+/**
+ * 색이 바뀌는 순간 전환 효과(transition)를 잠깐 끈다 (theme.css 의 .theme-switching).
+ * 마우스 올림 효과가 있는 카드·탭·버튼만 늦게 바뀌어 번쩍이지 않고 화면 전체가 한 번에 바뀌게.
+ */
+function withoutTransitions(change: () => void): void {
+  const root = document.documentElement;
+  root.classList.add("theme-switching");
+  change();
+  void root.offsetWidth; // 효과를 끈 상태로 새 색을 바로 계산
+  requestAnimationFrame(() => root.classList.remove("theme-switching"));
+}
+
 /** 화면에만 적용 (쿠키는 그대로). 같은 화면의 다른 전환 버튼도 따라 바뀐다 */
 function showTheme(theme: Theme): void {
-  if (document.documentElement.dataset.theme === theme) return;
-  document.documentElement.dataset.theme = theme;
+  const root = document.documentElement;
+  if (root.dataset.theme === theme) return;
+  withoutTransitions(() => {
+    root.dataset.theme = theme;
+  });
   window.dispatchEvent(new Event(EVENT));
 }
 
@@ -62,7 +77,14 @@ export function ThemeSync() {
     window.addEventListener("focus", fromCookie);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("pageshow", fromCookie);
+    // '기기 설정'일 때 기기의 밝게·어둡게가 바뀌면 색은 CSS 가 바꾸고, 여기서는 전환 효과만 끈다
+    const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const onScheme = () => {
+      if (currentTheme() === "system") withoutTransitions(() => {});
+    };
+    scheme.addEventListener("change", onScheme);
     return () => {
+      scheme.removeEventListener("change", onScheme);
       ch?.close();
       window.removeEventListener("focus", fromCookie);
       document.removeEventListener("visibilitychange", onVisible);
@@ -90,7 +112,7 @@ export default function ThemeToggle({ compact = false, className = "" }: { compa
             aria-label={LABELS[value]}
             title={LABELS[value]}
             onClick={() => applyTheme(value)}
-            className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-[11px] font-medium ${
               active ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"
             }`}
           >

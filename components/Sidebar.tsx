@@ -10,7 +10,6 @@ import {
   Target, TrendingUp, Timer,
 } from "lucide-react";
 import { visibleMenuItems, type MenuItem, type PageId } from "@/lib/menus";
-import ThemeToggle from "@/components/ThemeToggle";
 
 // 메뉴 정의(키·이름·아이콘·그룹·adminOnly)는 lib/menus 한 곳에 둔다 (포털 메뉴 목록 API 와 공용).
 // 기존 import 경로 호환을 위해 PageId·isAdminOnlyPage 를 여기서도 내보낸다.
@@ -152,9 +151,6 @@ export default function Sidebar({
             >
               <LogOut size={16} />
             </button>
-          </div>
-          <div className="px-3 pt-1">
-            <ThemeToggle className="w-full" />
           </div>
         </div>
       </aside>
