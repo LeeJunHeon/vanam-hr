@@ -122,6 +122,38 @@ export function parseEmployeeIds(raw: unknown): number[] | null {
 /** 직원 정렬 — 직원 관리 화면과 같은 기준(사번 오름차순) */
 export const EMPLOYEE_ORDER = [{ employeeNo: "asc" as const }];
 
+/** 회차 대상자 후보 = 재직자 (인사 전용 계정 제외) */
+export const PERF_TARGET_WHERE = { isActive: true, isHrOnly: false } as const;
+
+/** 중복 없는 직원 id 가 모두 존재하는지 */
+export async function allEmployeesExist(ids: number[]): Promise<boolean> {
+  if (ids.length === 0) return true;
+  return (await prisma.employee.count({ where: { id: { in: ids } } })) === ids.length;
+}
+
+/** 회차 행 만들기 (수동·자동 공용). 검증은 호출자가 한다. 같은 분기가 있으면 P2002 */
+export async function createPerfCycle(
+  db: Pick<Prisma.TransactionClient, "perfCycle">,
+  args: { yq: YearQuarter; dates: CycleDates; targetEmployeeIds: number[]; createdById: number | null }
+): Promise<{ id: number }> {
+  return db.perfCycle.create({
+    data: {
+      year: args.yq.year,
+      quarter: args.yq.quarter,
+      submitStart: ymdToDate(args.dates.submitStart),
+      submitEnd: ymdToDate(args.dates.submitEnd),
+      targetEmployeeIds: args.targetEmployeeIds,
+      createdById: args.createdById,
+    },
+    select: { id: true },
+  });
+}
+
+/** 유니크 제약 위반(P2002)인지 — 같은 분기 회차가 이미 있을 때 */
+export function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === "P2002";
+}
+
 // ── 기본 정보(info) ──
 
 /**

@@ -11,12 +11,16 @@ import {
 } from "@/lib/performance/rules";
 import {
   EMPLOYEE_ORDER,
+  PERF_TARGET_WHERE,
+  allEmployeesExist,
+  createPerfCycle,
   cycleView,
+  isUniqueViolation,
   loadStartQuarter,
   loadSubmitDefaultDays,
   parseEmployeeIds,
   perfTodayYmd,
-  ymdToDate,
+  sessionEmployeeId,
 } from "@/lib/performance/server";
 import { notifyPerfOpen } from "@/lib/performance/open-notify";
 
@@ -34,7 +38,7 @@ export async function GET() {
       loadSubmitDefaultDays(),
       loadStartQuarter(),
       prisma.employee.findMany({
-        where: { isActive: true, isHrOnly: false },
+        where: PERF_TARGET_WHERE,
         orderBy: EMPLOYEE_ORDER,
         select: { id: true, name: true, department: { select: { name: true } } },
       }),
@@ -119,8 +123,7 @@ export async function POST(request: NextRequest) {
     if (!ids || ids.length === 0) {
       return NextResponse.json({ error: "대상자를 1명 이상 선택해 주세요." }, { status: 400 });
     }
-    const found = await prisma.employee.count({ where: { id: { in: ids } } });
-    if (found !== ids.length) {
+    if (!(await allEmployeesExist(ids))) {
       return NextResponse.json({ error: "존재하지 않는 직원이 포함되어 있습니다." }, { status: 400 });
     }
 
@@ -129,23 +132,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "이미 같은 분기 회차가 있습니다." }, { status: 409 });
     }
 
-    const createdById = session.user.employeeId;
-    const created = await prisma.perfCycle.create({
-      data: {
-        ...yq,
-        submitStart: ymdToDate(submitStart),
-        submitEnd: ymdToDate(submitEnd),
-        targetEmployeeIds: ids,
-        createdById: Number.isInteger(createdById) ? (createdById as number) : null,
-      },
-      select: { id: true },
+    const created = await createPerfCycle(prisma, {
+      yq,
+      dates: { submitStart, submitEnd },
+      targetEmployeeIds: ids,
+      createdById: sessionEmployeeId(session),
     });
     // 대상자 전원(퇴사자 제외)에게 회차 등록 알림 1회 — 제출 기간이 열렸는지와 무관
     // (실패해도 회차 생성은 성공 — 로그만)
     await notifyPerfOpen(created.id, "create");
     return NextResponse.json({ id: created.id }, { status: 201 });
   } catch (error) {
-    if ((error as { code?: string })?.code === "P2002") {
+    if (isUniqueViolation(error)) {
       return NextResponse.json({ error: "이미 같은 분기 회차가 있습니다." }, { status: 409 });
     }
     console.error("POST /api/performance/cycles error:", error);

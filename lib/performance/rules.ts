@@ -34,14 +34,19 @@ export function diffDaysYmd(from: string, to: string): number {
   return Math.round((ymdToUtcMs(to) - ymdToUtcMs(from)) / 86400000);
 }
 
-const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+export const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+
+/** 요일 0=일 … 6=토 */
+export function weekdayOfYmd(ymd: string): number {
+  return new Date(ymdToUtcMs(ymd)).getUTCDay();
+}
 
 /** "10월 12일" / withWeekday 면 "10월 12일(월)" */
 export function formatMonthDay(ymd: string, withWeekday = false): string {
   const [, m, d] = ymd.split("-").map(Number);
   const base = `${m}월 ${d}일`;
   if (!withWeekday) return base;
-  return `${base}(${WEEKDAYS[new Date(ymdToUtcMs(ymd)).getUTCDay()]})`;
+  return `${base}(${WEEKDAYS[weekdayOfYmd(ymd)]})`;
 }
 
 function kstParts(iso: string) {

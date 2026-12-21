@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { Loader2, Save, Clock } from "lucide-react";
+import Toggle from "@/components/Toggle";
 
 // 시스템 설정 → 연차 정책 탭의 "지각 차감" 영역. GET/PUT /api/annual-leave/late-penalty (lib/late-penalty).
 // 시간 규칙은 화면에서 시간 단위로 입력하고 분으로 저장한다.
@@ -78,25 +79,6 @@ async function loadEmployees(): Promise<EmployeeOption[]> {
     console.error("employees fetch error:", e);
     return [];
   }
-}
-
-function Toggle({ on, onChange }: { on: boolean; onChange: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onChange}
-      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-        on ? "bg-blue-600" : "bg-gray-300"
-      }`}
-      aria-pressed={on}
-    >
-      <span
-        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-          on ? "translate-x-6" : "translate-x-1"
-        }`}
-      />
-    </button>
-  );
 }
 
 const inputCls =

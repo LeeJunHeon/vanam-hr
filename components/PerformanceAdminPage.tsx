@@ -2,16 +2,29 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Loader2, TrendingUp, X, Plus, Settings, ChevronLeft, ChevronRight, Lock } from "lucide-react";
+import Toggle from "@/components/Toggle";
 import PerfSheetForm, { PerfExampleBadge, PerfStatusBadge } from "@/components/performance/PerfSheetForm";
 import PerfReviewPanel, { type PerfReviewData } from "@/components/performance/PerfReviewPanel";
 import { filesById, type PerfFileMeta } from "@/lib/performance/files";
 import type { PerfContent, PerfInfo } from "@/lib/performance/form";
 import {
+  checkPerfAutoRule,
+  formatAutoPeriod,
+  previewAutoCycles,
+  type PerfAutoRule,
+  type PerfAutoSettings,
+  type PerfAutoSettingsView,
+  type PreviewCycle,
+} from "@/lib/performance/auto-cycle-plan";
+import {
+  WEEKDAYS,
   addDaysYmd,
   checkQuarter,
   cycleProgressLabel,
   formatKstShort,
+  formatMonthDay,
   quarterKey,
+  quarterLabel,
   REVIEW_STATUS_META,
   type CycleState,
   type ReviewStatus,
@@ -82,6 +95,52 @@ interface SheetView {
 const INPUT_CLS =
   "w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-200 disabled:bg-gray-50 disabled:text-gray-500";
 
+/** 자동 회차 설정 저장 — 실패하면 화면에 보여 줄 문구 */
+async function putAutoSettings(
+  s: PerfAutoSettings
+): Promise<{ ok: true; view: PerfAutoSettingsView } | { ok: false; error: string }> {
+  try {
+    const res = await fetch("/api/performance/auto-settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: s.enabled,
+        deadlineWeek: s.deadlineWeek,
+        deadlineWeekday: s.deadlineWeekday,
+        openDaysBefore: s.openDaysBefore,
+        holidayMode: s.holidayMode,
+        excludeEmployeeIds: s.excludeEmployeeIds,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data.error ?? "저장하지 못했습니다." };
+    return { ok: true, view: data };
+  } catch {
+    return { ok: false, error: "네트워크 오류로 저장하지 못했습니다." };
+  }
+}
+
+/** 설정(화면에서 고치는 중인 값 포함)으로 앞으로의 분기 4개 계산 */
+function autoPreview(view: PerfAutoSettingsView, rule: PerfAutoRule, cycles: CycleItem[]): PreviewCycle[] {
+  return previewAutoCycles({
+    todayYmd: view.todayYmd,
+    rule,
+    startQuarter: view.startQuarter,
+    lastQuarter: view.lastQuarter,
+    existing: cycles,
+    holidays: new Set(view.holidays),
+  });
+}
+
+/** 헤더 아래 한 줄의 상태 문구 */
+function autoStatusText(view: PerfAutoSettingsView, cycles: CycleItem[]): string {
+  if (!view.enabled) return "꺼짐 — 회차를 직접 만들어야 합니다";
+  const next = autoPreview(view, view, cycles).find((p) => p.status === "due" || p.status === "planned");
+  if (!next) return "켜짐";
+  const created = next.status === "due" ? "곧 생성(1시간 이내)" : `${formatMonthDay(next.submitStart, true)} 생성`;
+  return `다음: ${quarterLabel(next.year, next.quarter)} · ${created} · ${formatMonthDay(next.submitEnd, true)} 마감`;
+}
+
 export default function PerformanceAdminPage() {
   const [cycles, setCycles] = useState<CycleItem[]>([]);
   const [defaults, setDefaults] = useState<CycleDefaults | null>(null);
@@ -106,6 +165,11 @@ export default function PerformanceAdminPage() {
   const reviewDirtyRef = useRef(false);
 
   const [cycleModal, setCycleModal] = useState<"create" | "edit" | null>(null);
+  // 자동 회차 생성 설정 (못 불러오면 null)
+  const [auto, setAuto] = useState<PerfAutoSettingsView | null>(null);
+  const [autoLoading, setAutoLoading] = useState(true);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [autoModal, setAutoModal] = useState(false);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [toast, setToast] = useState("");
 
@@ -166,6 +230,27 @@ export default function PerformanceAdminPage() {
     }
   }, [selectCycle]);
 
+  const loadAuto = useCallback(async () => {
+    try {
+      const res = await fetch("/api/performance/auto-settings", { cache: "no-store" });
+      if (res.ok) setAuto(await res.json());
+    } catch (e) {
+      console.error("perf auto-settings fetch error:", e);
+    } finally {
+      setAutoLoading(false);
+    }
+  }, []);
+
+  const toggleAuto = async () => {
+    if (!auto || autoSaving) return;
+    setAutoSaving(true);
+    const r = await putAutoSettings({ ...auto, enabled: !auto.enabled });
+    setAutoSaving(false);
+    if (!r.ok) return showToast(r.error);
+    setAuto(r.view);
+    showToast(r.view.enabled ? "자동 회차 생성을 켰습니다." : "자동 회차 생성을 껐습니다.");
+  };
+
   const loadSheet = useCallback(async (employeeId: number, year: number, quarter: number) => {
     const req = ++sheetReq.current;
     setSheetLoading(true);
@@ -194,7 +279,8 @@ export default function PerformanceAdminPage() {
 
   useEffect(() => {
     loadCycles();
-  }, [loadCycles]);
+    loadAuto();
+  }, [loadCycles, loadAuto]);
 
   // 저장하지 않은 04 변경이 있을 때만 창 닫기·새로고침 경고
   useEffect(() => {
@@ -448,6 +534,31 @@ export default function PerformanceAdminPage() {
         )}
       </div>
 
+      {/* 자동 회차 생성 */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 bg-white rounded-2xl border border-gray-100 px-4 py-3">
+        <Toggle
+          on={auto?.enabled ?? false}
+          onChange={toggleAuto}
+          disabled={!auto || autoSaving}
+          label="자동 회차 생성"
+        />
+        <span className="text-sm font-semibold text-gray-900">자동 회차 생성</span>
+        <span className="flex-1 min-w-0 text-sm text-gray-500">
+          {auto && !loading
+            ? autoStatusText(auto, cycles)
+            : autoLoading || loading
+              ? "불러오는 중..."
+              : "설정을 불러오지 못했습니다."}
+        </span>
+        <button
+          onClick={() => setAutoModal(true)}
+          disabled={!auto || loading || autoSaving}
+          className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
+        >
+          <Settings size={14} />자동 설정
+        </button>
+      </div>
+
       {loadError && <div className="text-sm text-rose-600">{loadError}</div>}
 
       {loading ? (
@@ -524,7 +635,21 @@ export default function PerformanceAdminPage() {
         <div className="lg:hidden fixed inset-0 z-50 bg-white overflow-y-auto p-4">{renderViewer(true)}</div>
       )}
 
-      {cycleModal && defaults && (
+      {autoModal && auto && (
+        <AutoCycleModal
+          view={auto}
+          cycles={cycles}
+          employees={employees}
+          onClose={() => setAutoModal(false)}
+          onSaved={(view) => {
+            setAuto(view);
+            setAutoModal(false);
+            showToast("자동 회차 설정을 저장했습니다.");
+          }}
+        />
+      )}
+
+      {cycleModal && defaults && !autoLoading && (
         <CycleModal
           mode={cycleModal}
           cycle={cycleModal === "edit" ? cycle : null}
@@ -532,11 +657,12 @@ export default function PerformanceAdminPage() {
           employees={employees}
           statusRows={cycleModal === "edit" ? rows : []}
           existingKeys={cycles.map((c) => quarterKey(c.year, c.quarter))}
+          defaultExcludeIds={auto?.excludeEmployeeIds ?? []}
           onClose={() => setCycleModal(null)}
           onSaved={async (savedId, msg) => {
             setCycleModal(null);
             showToast(msg);
-            await loadCycles(savedId);
+            await Promise.all([loadCycles(savedId), loadAuto()]);
             if (savedId != null && savedId === cycleId) loadRows(savedId);
           }}
         />
@@ -556,6 +682,231 @@ export default function PerformanceAdminPage() {
   );
 }
 
+// ── 자동 회차 설정 모달 (배경 클릭으로 닫히지 않음) ──
+const DEADLINE_WEEK_LABELS = ["첫 번째", "두 번째", "세 번째", "네 번째"];
+
+/** 미리보기 배지 — 표시할 것이 없으면 null */
+function previewBadge(p: PreviewCycle, enabled: boolean): { label: string; cls: string } | null {
+  if (p.status === "exists") return { label: "이미 회차 있음", cls: "bg-gray-100 text-gray-500" };
+  if (p.status === "done") return { label: "자동 처리 끝남", cls: "bg-gray-100 text-gray-500" };
+  if (p.status === "due" && enabled) return { label: "곧 생성", cls: "bg-emerald-50 text-emerald-700" };
+  return null;
+}
+
+function AutoCycleModal({
+  view,
+  cycles,
+  employees,
+  onClose,
+  onSaved,
+}: {
+  view: PerfAutoSettingsView;
+  cycles: CycleItem[];
+  employees: EmployeeOption[];
+  onClose: () => void;
+  onSaved: (view: PerfAutoSettingsView) => void;
+}) {
+  const [enabled, setEnabled] = useState(view.enabled);
+  const [week, setWeek] = useState(view.deadlineWeek);
+  const [weekday, setWeekday] = useState(view.deadlineWeekday);
+  const [openDays, setOpenDays] = useState(String(view.openDaysBefore));
+  const [holidayMode, setHolidayMode] = useState(view.holidayMode);
+  const [excluded, setExcluded] = useState<Set<number>>(() => new Set(view.excludeEmployeeIds));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const rule: PerfAutoRule = {
+    deadlineWeek: week,
+    deadlineWeekday: weekday,
+    openDaysBefore: Number(openDays),
+    holidayMode,
+  };
+  const ruleError = checkPerfAutoRule(rule);
+  const preview = ruleError ? [] : autoPreview(view, rule, cycles);
+  // 목록에 없는 직원(퇴사 등)은 세지 않는다 — 저장할 때는 그대로 남긴다
+  const excludedCount = employees.filter((e) => excluded.has(e.id)).length;
+
+  const toggle = (id: number) =>
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const save = async () => {
+    if (ruleError) return;
+    setSaving(true);
+    setError("");
+    const r = await putAutoSettings({ ...rule, enabled, excludeEmployeeIds: Array.from(excluded) });
+    setSaving(false);
+    if (r.ok) onSaved(r.view);
+    else setError(r.error);
+  };
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4">
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+          <h2 className="text-lg font-bold text-gray-900">자동 회차 설정</h2>
+          <button onClick={onClose} disabled={saving} className="text-gray-400 hover:text-gray-700 disabled:opacity-50">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div className="flex items-center gap-3">
+            <Toggle on={enabled} onChange={() => setEnabled((v) => !v)} label="자동 생성 사용" />
+            <span className="text-sm text-gray-800">자동 생성 사용</span>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 마감</label>
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-sm text-gray-600">분기 다음 달</span>
+              <select
+                value={week}
+                onChange={(e) => setWeek(Number(e.target.value))}
+                className={`${INPUT_CLS} bg-white`}
+                aria-label="마감 주"
+              >
+                {DEADLINE_WEEK_LABELS.map((label, i) => (
+                  <option key={label} value={i + 1}>{label}</option>
+                ))}
+              </select>
+              <select
+                value={weekday}
+                onChange={(e) => setWeekday(Number(e.target.value))}
+                className={`${INPUT_CLS} bg-white`}
+                aria-label="마감 요일"
+              >
+                {[1, 2, 3, 4, 5].map((d) => (
+                  <option key={d} value={d}>{WEEKDAYS[d]}요일</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 시작</label>
+            <div className="flex items-center gap-2 text-sm text-gray-600">
+              마감
+              <div className="w-20">
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={openDays}
+                  onChange={(e) => setOpenDays(e.target.value)}
+                  className={INPUT_CLS}
+                  aria-label="마감 며칠 전"
+                />
+              </div>
+              일 전부터
+            </div>
+            {ruleError && <p className="text-xs text-rose-600 mt-1.5">{ruleError}</p>}
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-gray-500 mb-1.5">마감일이 공휴일이면</label>
+            <select
+              value={holidayMode}
+              onChange={(e) => setHolidayMode(e.target.value === "keep" ? "keep" : "earlier")}
+              className={`${INPUT_CLS} bg-white`}
+              aria-label="마감일이 공휴일이면"
+            >
+              <option value="earlier">직전 근무일로 당김</option>
+              <option value="keep">그대로 둠(공휴일에도 마감)</option>
+            </select>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-xs font-semibold text-gray-500">
+                대상자 <span className="text-gray-400 font-normal">(재직자 전원 · 제외 {excludedCount}명)</span>
+              </label>
+              <span className="text-[11px] text-gray-400">체크한 직원을 제외합니다</span>
+            </div>
+            <div className="border border-gray-200 rounded-xl max-h-64 overflow-y-auto divide-y divide-gray-50">
+              {employees.map((e) => (
+                <label
+                  key={e.id}
+                  className="flex items-center gap-2 px-3 py-2 text-sm cursor-pointer hover:bg-gray-50"
+                >
+                  <input type="checkbox" checked={excluded.has(e.id)} onChange={() => toggle(e.id)} />
+                  <span className="text-xs text-gray-400 w-20 truncate">{e.departmentName ?? "-"}</span>
+                  <span className="flex-1 text-gray-800">{e.name}</span>
+                  {excluded.has(e.id) && <span className="text-[11px] text-gray-400">제외</span>}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {preview.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold text-gray-500 mb-1.5">예정 회차 미리보기</label>
+              <ul className="border border-gray-200 rounded-xl divide-y divide-gray-50">
+                {preview.map((p) => {
+                  const badge = previewBadge(p, enabled);
+                  return (
+                    <li
+                      key={quarterKey(p.year, p.quarter)}
+                      className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm text-gray-800"
+                    >
+                      <span className="flex-1">
+                        {quarterLabel(p.year, p.quarter)} · {formatAutoPeriod(p)}
+                      </span>
+                      {p.holidayShifted && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700">
+                          공휴일로 당김
+                        </span>
+                      )}
+                      {badge && (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${badge.cls}`}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          <ul className="list-disc pl-4 space-y-1 text-xs text-gray-400">
+            <li>회차는 제출 시작일 오전 9시 무렵 생성되고 대상자에게 알림이 한 번 갑니다.</li>
+            <li>이미 회차가 있는 분기는 건너뜁니다.</li>
+            <li>자동 생성된 회차를 삭제하면 그 분기는 다시 만들지 않습니다.</li>
+            <li>미리보기의 공휴일은 지금 등록된 공휴일 기준이고, 실제 날짜는 생성할 때 다시 계산합니다.</li>
+          </ul>
+
+          {error && <div className="text-sm text-rose-600">{error}</div>}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-gray-100">
+          <button
+            onClick={onClose}
+            disabled={saving}
+            className="px-4 py-2.5 bg-white border border-gray-200 text-gray-600 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
+          >
+            취소
+          </button>
+          <button
+            onClick={save}
+            disabled={saving || !!ruleError}
+            className="inline-flex items-center gap-2 bg-blue-600 text-white text-sm font-semibold px-5 py-2.5 rounded-xl hover:bg-blue-700 disabled:opacity-50"
+          >
+            {saving && <Loader2 size={16} className="animate-spin" />}
+            저장
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── 회차 만들기 / 설정 모달 (배경 클릭으로 닫히지 않음) ──
 function CycleModal({
   mode,
@@ -564,6 +915,7 @@ function CycleModal({
   employees,
   statusRows,
   existingKeys,
+  defaultExcludeIds,
   onClose,
   onSaved,
 }: {
@@ -573,6 +925,8 @@ function CycleModal({
   employees: EmployeeOption[];
   statusRows: StatusRow[];
   existingKeys: string[];
+  /** 만들기 모드에서 처음에 체크를 풀어 둘 직원 (자동 회차 설정의 제외 목록) */
+  defaultExcludeIds: number[];
   onClose: () => void;
   onSaved: (cycleId: number | null, msg: string) => void;
 }) {
@@ -601,7 +955,12 @@ function CycleModal({
     [statusRows]
   );
   const [checked, setChecked] = useState<Set<number>>(
-    () => new Set(isEdit ? statusRows.map((r) => r.employeeId) : employees.map((e) => e.id))
+    () =>
+      new Set(
+        isEdit
+          ? statusRows.map((r) => r.employeeId)
+          : employees.map((e) => e.id).filter((id) => !defaultExcludeIds.includes(id))
+      )
   );
 
   const canDelete = isEdit && statusRows.every((r) => !r.hasSubmitted);

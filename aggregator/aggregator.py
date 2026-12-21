@@ -139,6 +139,19 @@ def leave_negative_sweep_slot(now_kst: datetime):
     return (now_kst.date(), now_kst.hour)
 
 
+# 분기 성과 회차 자동 생성 스윕 시각 (KST, 이 시각들 사이에만 한 시간에 한 번 — 알림이 밤에 나가지 않게)
+PERF_CYCLE_SWEEP_FIRST_HOUR = 9
+PERF_CYCLE_SWEEP_LAST_HOUR = 18
+
+
+def perf_cycle_sweep_slot(now_kst: datetime):
+    """성과 회차 자동 생성 스윕 시각 게이트 — KST 09~18시면 (날짜, 시) 를 돌려주고 밖이면 None.
+    같은 (날짜, 시) 에는 한 번만 부른다(호출자가 마지막 값과 비교)."""
+    if not (PERF_CYCLE_SWEEP_FIRST_HOUR <= now_kst.hour <= PERF_CYCLE_SWEEP_LAST_HOUR):
+        return None
+    return (now_kst.date(), now_kst.hour)
+
+
 # 직원 지각 알림(late_watch) — 받을 사람 설정 키(hr.policy_settings, 값 = 직원 id, 빈 값/행 없음 = 지정 안 함)
 LATE_WATCH_POLICY_KEY = "late_watch_employee_id"
 LATE_WATCH_LINK_PAGE = "attendance-overview"  # 관리자 전체 근태 조회 (lib/menus.ts)
@@ -241,6 +254,8 @@ class Aggregator:
         self._last_trip_report_sweep_date = None
         # 잔여 연차 마이너스 알림 스윕 시각 게이트 ((날짜, 시) — KST 08~20시 한 시간에 한 번)
         self._last_leave_negative_sweep_slot = None
+        # 분기 성과 회차 자동 생성 스윕 시각 게이트 ((날짜, 시) — KST 09~18시 한 시간에 한 번)
+        self._last_perf_cycle_sweep_slot = None
 
     def aggregate_today(self):
         """매 사이클 1회 실행. 활성 직원 각각에 대해 어제+오늘 두 work_date 처리."""
@@ -504,6 +519,12 @@ class Aggregator:
             self._sweep_leave_negative()
         except Exception as e:
             self.logger.error(f"_sweep_leave_negative 예외: {e}")
+
+        # 분기 성과 회차 자동 생성 스윕 — KST 09~18시 한 시간에 한 번 (판단·생성·알림은 HR 쪽)
+        try:
+            self._sweep_perf_cycles()
+        except Exception as e:
+            self.logger.error(f"_sweep_perf_cycles 예외: {e}")
 
         total = time.time() - cycle_start
         self.logger.info(
@@ -1782,6 +1803,48 @@ class Aggregator:
                         )
         except Exception as e:
             self.logger.error(f"[leave-negative-sweep] 호출 실패: {e}")
+
+    def _sweep_perf_cycles(self):
+        """분기 성과 회차 자동 생성 — HR 내부 API(/api/internal/sweep-perf-cycles) 호출.
+
+        KST 09~18시 사이에 한 시간에 한 번(시각 게이트 perf_cycle_sweep_slot), 그 밖에는 부르지 않는다.
+        켜짐 여부·날짜 판단·생성·알림은 HR 쪽(lib/performance/auto-cycle)에서 한다.
+        HR_INTERNAL_URL/INTERNAL_API_TOKEN 미설정 시 return(데몬 중단 금지). 모든 예외 흡수하고 error 로그만.
+        """
+        slot = perf_cycle_sweep_slot(datetime.now(KST))
+        if slot is None or self._last_perf_cycle_sweep_slot == slot:
+            return
+        # 시각 게이트: env 체크보다 먼저 통과 처리해야 재시도 폭주를 막는다.
+        self._last_perf_cycle_sweep_slot = slot
+
+        hr_url = os.environ.get("HR_INTERNAL_URL")
+        token = os.environ.get("INTERNAL_API_TOKEN")
+        if not hr_url or not token:
+            return
+        try:
+            req = urllib.request.Request(
+                f"{hr_url}/api/internal/sweep-perf-cycles",
+                data=json.dumps({}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                if resp.status >= 400:
+                    self.logger.error(f"[perf-cycle-sweep] HR 응답 오류: {resp.status}")
+                else:
+                    r = json.loads(resp.read().decode("utf-8") or "{}")
+                    if r.get("error"):
+                        self.logger.error(f"[perf-cycle-sweep] HR 처리 실패: {r['error']}")
+                    for c in r.get("created") or []:
+                        self.logger.info(
+                            f"[perf-cycle-sweep] {c.get('year')}년 {c.get('quarter')}분기 회차 생성 "
+                            f"(대상 {c.get('targetCount', 0)}명, 알림 {c.get('notified', 0)}건)"
+                        )
+        except Exception as e:
+            self.logger.error(f"[perf-cycle-sweep] 호출 실패: {e}")
 
     def _check_disconnect_alert(
         self,
