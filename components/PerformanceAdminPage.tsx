@@ -448,6 +448,7 @@ export default function PerformanceAdminPage() {
                   employeeId={viewEmpId}
                   year={viewQuarter.year}
                   quarter={viewQuarter.quarter}
+                  sheetStatus={sheet.status}
                   review={sheet.review}
                   viewerName={sheet.viewerName}
                   dirtyRef={reviewDirtyRef}

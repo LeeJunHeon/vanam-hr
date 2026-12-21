@@ -84,7 +84,7 @@ export default function MyPerformancePage() {
   const [toast, setToast] = useState("");
   // 증빙 파일 id → 메타 (불러온 것 + 이번에 올린 것)
   const [files, setFiles] = useState<Record<number, PerfFileMeta>>({});
-  // 올리는 중인 파일 수 — 0 이 아니면 제출을 막는다
+  // 올리는 중인 파일 수 — 0 이 아니면 제출·행 순서 변경·행 삭제·불러오기를 막는다
   const [uploadingCount, setUploadingCount] = useState(0);
 
   // 자동 저장용 최신 값 (타이머·이벤트 핸들러에서 읽음)
@@ -562,7 +562,9 @@ export default function MyPerformancePage() {
                     <p className="flex-1 text-sm text-sky-800">{importText}</p>
                     <button
                       onClick={importFromPrevious}
-                      className="shrink-0 inline-flex items-center justify-center gap-1.5 bg-white border border-sky-300 text-sky-700 text-sm font-semibold px-4 py-2 rounded-xl hover:bg-sky-100"
+                      disabled={uploadingCount > 0}
+                      title={uploadingCount > 0 ? "파일을 올리는 중에는 불러올 수 없습니다" : undefined}
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 bg-white border border-sky-300 text-sky-700 text-sm font-semibold px-4 py-2 rounded-xl hover:bg-sky-100 disabled:opacity-50 disabled:hover:bg-white"
                     >
                       <Download size={14} />불러오기
                     </button>
@@ -577,6 +579,7 @@ export default function MyPerformancePage() {
                   info={sheet.info}
                   files={files}
                   onUpload={canEdit ? uploadFile : undefined}
+                  uploading={uploadingCount > 0}
                 />
               </div>
             )

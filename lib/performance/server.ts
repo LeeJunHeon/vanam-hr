@@ -25,6 +25,7 @@ import {
   quarterEndYmd,
   quarterLabel,
   quarterStartYmd,
+  reviewFinalizeBlockReason,
   type CycleDates,
   type CycleState,
   type YearQuarter,
@@ -226,12 +227,13 @@ export function parseBaseUpdatedAt(raw: unknown): Date | null | undefined {
 
 export type ReviewWriteResult =
   | { ok: true; updatedAt: Date }
-  | { ok: false; status: number; error: string; code?: "finalized" | "conflict" };
+  | { ok: false; status: number; error: string; code?: "finalized" | "revision" | "conflict" };
 
 /**
  * 04 기록 저장 (finalize 면 확정까지 한 번에).
  * 제출 이력이 있고, 미확정이고, review_updated_at 이 baseUpdatedAt 과 같을 때만 쓰는 조건부 update —
  * 다른 관리자가 그 사이 저장했으면 덮어쓰지 않고 409.
+ * 확정은 제출 완료(submitted) 상태에서만 — 수정 요청 중이면 409 (저장은 수정 요청 중에도 된다).
  */
 export async function writeReview(args: {
   employeeId: number;
@@ -245,7 +247,7 @@ export async function writeReview(args: {
   return prisma.$transaction(async (tx) => {
     const sheet = await tx.perfSheet.findUnique({
       where: { employeeId_year_quarter: { employeeId, ...yq } },
-      select: { id: true, submittedAt: true, reviewFinalizedAt: true },
+      select: { id: true, status: true, submittedAt: true, reviewFinalizedAt: true },
     });
     if (!sheet || !sheet.submittedAt) {
       return { ok: false as const, status: 404, error: "아직 제출하지 않은 성과입니다." };
@@ -253,6 +255,8 @@ export async function writeReview(args: {
     if (sheet.reviewFinalizedAt) {
       return { ok: false as const, status: 409, error: REVIEW_FINALIZED, code: "finalized" as const };
     }
+    const blocked = finalize ? reviewFinalizeBlockReason(sheet.status) : null;
+    if (blocked) return { ok: false as const, status: 409, error: blocked, code: "revision" as const };
 
     const now = new Date();
     const updated = await tx.perfSheet.updateMany({
@@ -261,6 +265,8 @@ export async function writeReview(args: {
         submittedAt: { not: null },
         reviewFinalizedAt: null,
         reviewUpdatedAt: baseUpdatedAt,
+        // 같은 순간에 들어온 수정 요청과 겹쳐도 둘 중 하나만 성공하게
+        ...(finalize ? { status: "submitted" } : {}),
       },
       data: {
         reviewContent: content,
@@ -270,14 +276,17 @@ export async function writeReview(args: {
       },
     });
     if (updated.count === 0) {
-      // 그 사이 확정됐는지, 다른 관리자가 저장했는지 구분해 알려 준다
+      // 그 사이 확정됐는지, 수정 요청이 들어왔는지, 다른 관리자가 저장했는지 구분해 알려 준다
       const cur = await tx.perfSheet.findUnique({
         where: { id: sheet.id },
-        select: { reviewFinalizedAt: true },
+        select: { status: true, reviewFinalizedAt: true },
       });
-      return cur?.reviewFinalizedAt
-        ? { ok: false as const, status: 409, error: REVIEW_FINALIZED, code: "finalized" as const }
-        : { ok: false as const, status: 409, error: REVIEW_CONFLICT, code: "conflict" as const };
+      if (cur?.reviewFinalizedAt) {
+        return { ok: false as const, status: 409, error: REVIEW_FINALIZED, code: "finalized" as const };
+      }
+      const curBlocked = finalize && cur ? reviewFinalizeBlockReason(cur.status) : null;
+      if (curBlocked) return { ok: false as const, status: 409, error: curBlocked, code: "revision" as const };
+      return { ok: false as const, status: 409, error: REVIEW_CONFLICT, code: "conflict" as const };
     }
     if (finalize) {
       await tx.perfSheetLog.create({

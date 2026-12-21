@@ -210,6 +210,16 @@ export function effectiveSheetStatus(dbStatus: string | null | undefined, hasCon
   return "none";
 }
 
+const REVIEW_FINALIZE_BLOCKED = "수정 요청 중인 성과는 직원이 다시 제출한 뒤 확정할 수 있습니다.";
+
+/**
+ * 04 평가를 확정할 수 없는 사유 (가능하면 null) — 서버와 관리자 화면이 같이 쓴다.
+ * 제출 완료일 때만 확정한다: 확정됨 ⇒ 제출 완료 ⇒ 직원이 수정·재제출 못 함.
+ */
+export function reviewFinalizeBlockReason(sheetStatus: string): string | null {
+  return sheetStatus === "submitted" ? null : REVIEW_FINALIZE_BLOCKED;
+}
+
 // ── 편집/제출 가능 여부 ──
 
 export interface SheetAccess {

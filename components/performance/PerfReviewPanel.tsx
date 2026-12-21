@@ -11,7 +11,7 @@ import {
   type PerfContent,
   type PerfRow,
 } from "@/lib/performance/form";
-import { formatKstDateDot, formatKstShort } from "@/lib/performance/rules";
+import { formatKstDateDot, formatKstShort, reviewFinalizeBlockReason } from "@/lib/performance/rules";
 
 // 04 면담 및 평가 기록 패널 — 성과 관리 화면의 제출본 열람 아래. 관리자 전용 (직원 화면에는 쓰지 않는다).
 // 기록이 바뀌어 다시 불러오면 부모가 key 를 바꿔 새로 마운트한다 (편집 상태 초기화).
@@ -38,6 +38,7 @@ export default function PerfReviewPanel({
   employeeId,
   year,
   quarter,
+  sheetStatus,
   review,
   viewerName,
   dirtyRef,
@@ -48,6 +49,8 @@ export default function PerfReviewPanel({
   employeeId: number;
   year: number;
   quarter: number;
+  /** 성과표 상태 — 제출 완료일 때만 확정할 수 있다 */
+  sheetStatus: string;
   review: PerfReviewData;
   viewerName: string;
   /** 저장하지 않은 변경 여부 — 부모가 이동·창 닫기 확인에 쓴다 */
@@ -67,6 +70,7 @@ export default function PerfReviewPanel({
   const [serverErrors, setServerErrors] = useState<string[]>([]);
 
   const finalized = !!review.finalizedAt;
+  const finalizeBlocked = reviewFinalizeBlockReason(sheetStatus);
   const target = { employeeId, year, quarter };
 
   const handleChange = (next: PerfContent) => {
@@ -217,31 +221,34 @@ export default function PerfReviewPanel({
           </button>
         </div>
       ) : (
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-          <p className={`flex-1 text-xs ${dirty ? "text-amber-700" : "text-gray-400"}`}>
-            {dirty
-              ? "저장하지 않은 변경이 있습니다"
-              : review.updatedAt
-                ? `저장됨 ${formatKstShort(review.updatedAt)}${review.updatedByName ? ` · ${review.updatedByName}` : ""}`
-                : ""}
-          </p>
-          <div className="flex justify-end gap-2">
-            <button
-              onClick={save}
-              disabled={!!busy || !dirty}
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-semibold hover:bg-gray-50 disabled:opacity-50"
-            >
-              {busy === "save" && <Loader2 size={14} className="animate-spin" />}
-              저장
-            </button>
-            <button
-              onClick={openFinalize}
-              disabled={!!busy}
-              className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
-            >
-              평가 확정
-            </button>
+        <div className="space-y-1.5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <p className={`flex-1 text-xs ${dirty ? "text-amber-700" : "text-gray-400"}`}>
+              {dirty
+                ? "저장하지 않은 변경이 있습니다"
+                : review.updatedAt
+                  ? `저장됨 ${formatKstShort(review.updatedAt)}${review.updatedByName ? ` · ${review.updatedByName}` : ""}`
+                  : ""}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={save}
+                disabled={!!busy || !dirty}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-semibold hover:bg-gray-50 disabled:opacity-50"
+              >
+                {busy === "save" && <Loader2 size={14} className="animate-spin" />}
+                저장
+              </button>
+              <button
+                onClick={openFinalize}
+                disabled={!!busy || !!finalizeBlocked}
+                className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
+              >
+                평가 확정
+              </button>
+            </div>
           </div>
+          {finalizeBlocked && <p className="text-right text-xs text-purple-700">{finalizeBlocked}</p>}
         </div>
       )}
 

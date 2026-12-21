@@ -155,8 +155,11 @@ interface EvidenceContextValue {
   upload?: (file: File) => Promise<PerfUploadResult>;
   /** 업로드가 끝난 그 순간의 최신 내용에 파일 id 를 더한다 (올리는 동안 입력한 다른 칸을 덮어쓰지 않게) */
   addFile: (sectionKey: string, rowIndex: number | null, field: PerfField, fileId: number) => void;
+  /** 올리는 중인 파일이 있는지 — 파일은 행 번호로 붙으므로 그동안 행 순서 변경·삭제를 막는다 */
+  uploading: boolean;
 }
-const EvidenceContext = createContext<EvidenceContextValue>({ files: {}, addFile: () => {} });
+const EvidenceContext = createContext<EvidenceContextValue>({ files: {}, addFile: () => {}, uploading: false });
+const ROWS_LOCKED_TEXT = "파일을 올리는 중에는 순서 변경·삭제를 할 수 없습니다";
 
 const EMPTY_EVIDENCE: PerfEvidenceValue = { text: "", fileIds: [] };
 const ERROR_CLEAR_MS = 5000;
@@ -494,6 +497,8 @@ function TableSection({
   readOnly: boolean;
   onRowsChange: (rows: PerfRow[]) => void;
 }) {
+  const { uploading: rowsLocked } = useContext(EvidenceContext);
+  const lockedTitle = rowsLocked ? ROWS_LOCKED_TEXT : undefined;
   const fixed = section.fixedRows != null;
   const maxRows = tableMaxRows(section);
   const update = (i: number, key: string, value: PerfCellValue) =>
@@ -537,13 +542,21 @@ function TableSection({
     <div className="flex items-center justify-end gap-0.5">
       {canReorder && (
         <>
-          <button type="button" onClick={() => move(i, -1)} disabled={i === 0} className={ICON_BTN} aria-label={`${i + 1}행 위로`}>
+          <button
+            type="button"
+            onClick={() => move(i, -1)}
+            disabled={rowsLocked || i === 0}
+            title={lockedTitle}
+            className={ICON_BTN}
+            aria-label={`${i + 1}행 위로`}
+          >
             <ChevronUp size={14} />
           </button>
           <button
             type="button"
             onClick={() => move(i, 1)}
-            disabled={i === rows.length - 1}
+            disabled={rowsLocked || i === rows.length - 1}
+            title={lockedTitle}
             className={ICON_BTN}
             aria-label={`${i + 1}행 아래로`}
           >
@@ -555,7 +568,9 @@ function TableSection({
         <button
           type="button"
           onClick={() => remove(i)}
-          className="p-1 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50"
+          disabled={rowsLocked}
+          title={lockedTitle}
+          className="p-1 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-gray-400"
           aria-label={`${i + 1}행 삭제`}
         >
           <Trash2 size={14} />
@@ -800,6 +815,7 @@ export default function PerfSheetForm({
   files,
   onUpload,
   onUpdate,
+  uploading = false,
 }: {
   form?: PerfForm;
   content: PerfContent;
@@ -811,6 +827,8 @@ export default function PerfSheetForm({
   onUpload?: (file: File) => Promise<PerfUploadResult>;
   /** "최신 내용 → 새 내용" 변경 — 업로드처럼 늦게 끝나는 변경이 그 사이 입력을 덮어쓰지 않게 */
   onUpdate?: (fn: (latest: PerfContent) => PerfContent) => void;
+  /** 올리는 중인 증빙 파일이 있는지 — 그동안 표의 행 순서 변경·삭제를 막는다 */
+  uploading?: boolean;
   /** info 칸 값 (직원명·부서·직급·평가기간·평가분기) */
   info?: PerfInfo;
   /** 부분 제목 옆에 붙일 표시 (예: 04 의 "관리자 전용") */
@@ -826,6 +844,7 @@ export default function PerfSheetForm({
       if (onUpdate) onUpdate(fn);
       else onChange?.(fn(content));
     },
+    uploading,
   };
 
   return (
