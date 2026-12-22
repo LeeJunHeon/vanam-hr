@@ -11,7 +11,7 @@ import {
   type PerfContent,
   type PerfRow,
 } from "@/lib/performance/form";
-import { formatKstDateDot, formatKstShort, reviewFinalizeBlockReason } from "@/lib/performance/rules";
+import { formatKstShort, reviewFinalizeBlockReason } from "@/lib/performance/rules";
 
 // 04 면담 및 평가 기록 패널 — 성과 관리 화면의 제출본 열람 아래. 관리자 전용 (직원 화면에는 쓰지 않는다).
 // 기록이 바뀌어 다시 불러오면 부모가 key 를 바꿔 새로 마운트한다 (편집 상태 초기화).
@@ -39,6 +39,7 @@ export default function PerfReviewPanel({
   year,
   quarter,
   sheetStatus,
+  submittedAt,
   review,
   viewerName,
   dirtyRef,
@@ -51,6 +52,8 @@ export default function PerfReviewPanel({
   quarter: number;
   /** 성과표 상태 — 제출 완료일 때만 확정할 수 있다 */
   sheetStatus: string;
+  /** 화면이 보던 최종 제출 시각 — 확정할 때 함께 보내 그 사이 다시 제출됐으면 409 */
+  submittedAt: string | null;
   review: PerfReviewData;
   viewerName: string;
   /** 저장하지 않은 변경 여부 — 부모가 이동·창 닫기 확인에 쓴다 */
@@ -121,7 +124,7 @@ export default function PerfReviewPanel({
       const res = await fetch("/api/performance/sheets/review/finalize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, content, baseUpdatedAt: review.updatedAt }),
+        body: JSON.stringify({ ...target, content, baseUpdatedAt: review.updatedAt, baseSubmittedAt: submittedAt }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -208,7 +211,7 @@ export default function PerfReviewPanel({
       {finalized ? (
         <div className="flex flex-wrap items-center gap-2 bg-indigo-50 border border-indigo-200 rounded-xl px-3 py-2">
           <span className="flex-1 min-w-0 text-sm font-semibold text-indigo-800">
-            평가 확정 {formatKstDateDot(review.finalizedAt!)}
+            평가 확정 {formatKstShort(review.finalizedAt!)}
             {review.finalizedByName ? ` · ${review.finalizedByName}` : ""}
           </span>
           <button

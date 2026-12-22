@@ -68,7 +68,7 @@ export async function POST(request: NextRequest) {
       const [sheet, cycle] = await Promise.all([
         tx.perfSheet.findUnique({
           where: { employeeId_year_quarter: { employeeId, ...yq } },
-          select: { id: true, status: true },
+          select: { id: true, status: true, draftSubmittedAt: true, reviewFinalizedAt: true },
         }),
         tx.perfCycle.findUnique({ where: { year_quarter: yq } }),
       ]);
@@ -78,6 +78,8 @@ export async function POST(request: NextRequest) {
         sheetStatus: sheet?.status ?? null,
         cycle: cycle ? cycleDates(cycle) : null,
         isTarget: cycle ? cycle.targetEmployeeIds.includes(employeeId) : false,
+        hasDraft: !!sheet?.draftSubmittedAt,
+        reviewFinalized: sheet?.reviewFinalizedAt != null,
       });
       if (!access.canEdit) return { ok: false as const, reason: access.reason };
       if (sheet) return { ok: true as const, sheetId: sheet.id };

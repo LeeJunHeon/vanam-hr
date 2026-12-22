@@ -2,8 +2,10 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Loader2, Bell } from "lucide-react";
+import { notifyChannelOn, type NotifyChannel } from "@/lib/notify-defaults";
 
-// 알림 종류 정의 (정책 키 prefix ↔ 라벨). 정책 키 notify_{type}_{app|email|push} (18종 × 앱/이메일/푸시, 행이 없으면 PUT 이 만든다).
+// 알림 종류 정의 (정책 키 prefix ↔ 라벨). 정책 키 notify_{type}_{app|email|push} (22종 × 앱/이메일/푸시, 행이 없으면 PUT 이 만든다).
+// 저장한 적 없는 키는 발송과 같은 기본값(lib/notify-defaults: 앱 켜짐·푸시 켜짐·이메일 꺼짐)으로 보여 준다.
 const NOTIFY_TYPES: { type: string; label: string; desc: string; channels: ("app" | "email" | "push")[] }[] = [
   { type: "approval_request", label: "새 결재 요청", desc: "휴가/근태 신청 시 결재자에게", channels: ["app", "email", "push"] },
   { type: "trip_request", label: "새 외근 결재 요청", desc: "외근 참여(결재 필요) 시 부서 결재자에게", channels: ["app", "email", "push"] },
@@ -19,7 +21,11 @@ const NOTIFY_TYPES: { type: string; label: string; desc: string; channels: ("app
   { type: "attendance_alert", label: "근태 확인 요청", desc: "결근/지각/조퇴 기록 시 본인에게", channels: ["app", "email", "push"] },
   { type: "team_schedule", label: "팀 일정 안내", desc: "같은 부서 동료의 휴가/반차 승인 시 팀원에게", channels: ["app", "email", "push"] },
   { type: "perf_revision", label: "성과 수정 요청", desc: "관리자가 성과 수정을 요청하면 본인에게", channels: ["app", "email", "push"] },
-  { type: "perf_open", label: "성과 회차 등록", desc: "성과 제출 회차가 만들어지거나 대상자로 추가되면 본인에게", channels: ["app", "email", "push"] },
+  { type: "perf_open", label: "성과 회차 등록", desc: "성과 제출 회차가 만들어지거나 대상자로 추가되면, 초안 마감이 처음 정해지면 본인에게", channels: ["app", "email", "push"] },
+  { type: "perf_draft", label: "성과 초안 제출", desc: "담당 직원이 성과 초안을 제출하거나 다시 제출하면 상급자에게", channels: ["app", "email", "push"] },
+  { type: "perf_feedback", label: "성과 검토 의견", desc: "상급자가 검토 의견을 보내거나 고치면 본인에게", channels: ["app", "email", "push"] },
+  { type: "perf_final", label: "성과 최종 제출", desc: "담당 직원이 최종 제출하면 상급자에게 (수정 요청 뒤 다시 제출하면 요청한 관리자에게도)", channels: ["app", "email", "push"] },
+  { type: "perf_reminder", label: "성과 마감 안내", desc: "초안·최종 마감 직전 근무일에 안 낸 대상자에게, 초안 마감 다음 근무일에 의견을 안 보낸 상급자에게", channels: ["app", "email", "push"] },
   { type: "request_retime", label: "근태 신청 시각 변경", desc: "관리자가 내 승인된 반차 등의 시각을 바꾸면", channels: ["app", "email", "push"] },
   { type: "leave_negative", label: "연차 마이너스", desc: "지각 차감으로 잔여 연차가 0 미만이 되면 본인과 지정한 사람에게", channels: ["app", "email", "push"] },
   { type: "late_watch", label: "직원 지각 알림", desc: "직원의 지각이 기록되면 지정한 사람에게 (다음 근무일)", channels: ["app", "email", "push"] },
@@ -189,7 +195,9 @@ export default function NotificationSettingsPage() {
 
   // 토글 스위치 (작은 pill 형태)
   const Switch = ({ keyName }: { keyName: string }) => {
-    const on = !!flags[keyName];
+    // 저장한 적 없는 키는 발송과 같은 기본값
+    const channel = keyName.slice(keyName.lastIndexOf("_") + 1) as NotifyChannel;
+    const on = keyName in flags ? flags[keyName] : notifyChannelOn(channel, undefined);
     const busy = savingKey === keyName;
     return (
       <button

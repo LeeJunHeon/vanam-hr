@@ -2,6 +2,7 @@
 import { NextResponse } from "next/server";
 import type { Session } from "next-auth";
 import { prisma } from "@/lib/prisma";
+import { isAdminSession, requireSession } from "@/lib/auth-helpers";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { kstTodayYmd } from "@/lib/kst-date";
 import {
@@ -20,6 +21,7 @@ import {
   formatYmdDot,
   getCycleState,
   getDDay,
+  getDraftDDay,
   parseQuarterSetting,
   parseYearQuarter,
   quarterEndYmd,
@@ -28,6 +30,7 @@ import {
   reviewFinalizeBlockReason,
   type CycleDates,
   type CycleState,
+  type PerfViewer,
   type YearQuarter,
 } from "@/lib/performance/rules";
 
@@ -48,16 +51,109 @@ export function ymdToDate(ymd: string): Date {
   return new Date(`${ymd}T00:00:00.000Z`);
 }
 
-export function cycleDates(c: { submitStart: Date; submitEnd: Date }): CycleDates {
-  return { submitStart: dateToYmd(c.submitStart), submitEnd: dateToYmd(c.submitEnd) };
+export function cycleDates(c: { submitStart: Date; submitEnd: Date; draftEnd?: Date | null }): CycleDates {
+  return {
+    submitStart: dateToYmd(c.submitStart),
+    submitEnd: dateToYmd(c.submitEnd),
+    draftEnd: c.draftEnd ? dateToYmd(c.draftEnd) : null,
+  };
 }
 
+export type CycleView = CycleDates & { draftEnd: string | null; state: CycleState; dDay: number; draftDDay: number | null };
+
 export function cycleView(
-  c: { submitStart: Date; submitEnd: Date },
+  c: { submitStart: Date; submitEnd: Date; draftEnd?: Date | null },
   todayYmd: string
-): CycleDates & { state: CycleState; dDay: number } {
+): CycleView {
   const dates = cycleDates(c);
-  return { ...dates, state: getCycleState(dates, todayYmd), dDay: getDDay(dates, todayYmd) };
+  return {
+    ...dates,
+    draftEnd: dates.draftEnd ?? null,
+    state: getCycleState(dates, todayYmd),
+    dDay: getDDay(dates, todayYmd),
+    draftDDay: getDraftDDay(dates, todayYmd),
+  };
+}
+
+// ── 행 잠금 ──
+
+/**
+ * 트랜잭션 안에서 성과표 행을 먼저 잠근다(SELECT ... FOR UPDATE) — 초안·최종 제출, 검토 의견 저장, 04 확정이
+ * 같은 행을 동시에 바꿀 때 하나씩 차례로 조건을 다시 확인하게 한다.
+ */
+export async function lockPerfSheet(db: Pick<Prisma.TransactionClient, "$queryRaw">, sheetId: number): Promise<void> {
+  await db.$queryRaw`SELECT id FROM hr.perf_sheets WHERE id = ${sheetId} FOR UPDATE`;
+}
+
+// ── 누가 보는가 (상급자 지정) ──
+
+/** 재직 중인 직원 id 만 */
+export async function activeEmployeeIds(ids: number[]): Promise<Set<number>> {
+  if (ids.length === 0) return new Set();
+  const rows = await prisma.employee.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true } });
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * 이 사람이 지금 상급자로 지정된 재직 직원 id. 본인이 재직자가 아니면 빈 집합(상급자 = 지정된 재직자).
+ */
+export async function loadSupervisedIds(supervisorId: number | null): Promise<Set<number>> {
+  if (supervisorId == null) return new Set();
+  const pairs = await prisma.perfSupervisor.findMany({ where: { supervisorId }, select: { employeeId: true } });
+  if (pairs.length === 0) return new Set();
+  const active = await activeEmployeeIds([supervisorId, ...pairs.map((p) => p.employeeId)]);
+  if (!active.has(supervisorId)) return new Set();
+  return new Set(pairs.map((p) => p.employeeId).filter((id) => active.has(id)));
+}
+
+/** 세션 → 조회·검토 의견 권한 판단 재료 */
+export async function loadPerfViewer(session: Session): Promise<PerfViewer> {
+  const employeeId = sessionEmployeeId(session);
+  return {
+    employeeId,
+    isAdmin: isAdminSession(session),
+    supervisedIds: await loadSupervisedIds(employeeId),
+  };
+}
+
+/**
+ * 성과 관리 화면 API — 관리자 또는 담당 직원이 1명 이상인 상급자. 그 밖은 403.
+ * (로그인하지 않았으면 401)
+ */
+export async function requirePerfReviewer(): Promise<
+  { ok: true; session: Session; viewer: PerfViewer } | { ok: false; response: NextResponse }
+> {
+  const r = await requireSession();
+  if (!r.ok) return r;
+  const viewer = await loadPerfViewer(r.session);
+  if (!viewer.isAdmin && viewer.supervisedIds.size === 0) {
+    return { ok: false, response: NextResponse.json({ error: "성과 관리 권한이 없습니다." }, { status: 403 }) };
+  }
+  return { ok: true, session: r.session, viewer };
+}
+
+/** /api/me·포털 메뉴용 — 담당 직원이 1명 이상인 상급자인지 */
+export async function isPerfSupervisor(employeeId: number | null): Promise<boolean> {
+  return (await loadSupervisedIds(employeeId)).size > 0;
+}
+
+/** 직원의 지금 상급자(재직자) — 사번 순 */
+export async function loadSupervisorsOf(employeeId: number): Promise<{ id: number; name: string }[]> {
+  const pairs = await prisma.perfSupervisor.findMany({ where: { employeeId }, select: { supervisorId: true } });
+  if (pairs.length === 0) return [];
+  return prisma.employee.findMany({
+    where: { id: { in: pairs.map((p) => p.supervisorId) }, isActive: true },
+    orderBy: EMPLOYEE_ORDER,
+    select: { id: true, name: true },
+  });
+}
+
+/** 직원 id → 이름 (없는 id 는 빠진다) */
+export async function loadEmployeeNames(ids: Iterable<number>): Promise<Map<number, string>> {
+  const list = Array.from(new Set(ids));
+  if (list.length === 0) return new Map();
+  const rows = await prisma.employee.findMany({ where: { id: { in: list } }, select: { id: true, name: true } });
+  return new Map(rows.map((r) => [r.id, r.name]));
 }
 
 /** policy_settings "perf_submit_default_days" (없거나 숫자가 아니면 7) */
@@ -143,6 +239,7 @@ export async function createPerfCycle(
       quarter: args.yq.quarter,
       submitStart: ymdToDate(args.dates.submitStart),
       submitEnd: ymdToDate(args.dates.submitEnd),
+      draftEnd: args.dates.draftEnd ? ymdToDate(args.dates.draftEnd) : null,
       targetEmployeeIds: args.targetEmployeeIds,
       createdById: args.createdById,
     },
@@ -158,42 +255,61 @@ export function isUniqueViolation(error: unknown): boolean {
 // ── 기본 정보(info) ──
 
 /**
- * 성과표에 보여 줄 직원 프로필 — 제출 때 perf_sheets.profile_snapshot 에도 이 모양으로 저장.
+ * 성과표에 보여 줄 직원 프로필 — 최종 제출 때 perf_sheets.profile_snapshot 에도 이 모양으로 저장.
  * 부서·직급은 인사 관리 값이 실제와 달라 성과표에서 직원이 직접 입력한다(basic 섹션).
+ * supervisor = 상급자 이름을 쉼표로 이은 값(없으면 "미지정") — snapshot 에 남겨 지정이 바뀌어도 지난 성과표 표시는 그대로.
  */
 export interface PerfProfile {
   name: string;
+  supervisor?: string;
 }
 
-/** 현재 직원 이름. 직원이 없으면 빈 값 */
+export const NO_SUPERVISOR_TEXT = "미지정";
+
+/** 상급자 이름들 → 표시 값 */
+export function supervisorText(names: string[]): string {
+  return names.length > 0 ? names.join(", ") : NO_SUPERVISOR_TEXT;
+}
+
+/** 현재 직원 이름과 지금 상급자. 직원이 없으면 빈 값 */
 export async function loadEmployeeProfile(employeeId: number): Promise<PerfProfile> {
-  const e = await prisma.employee.findUnique({ where: { id: employeeId }, select: { name: true } });
-  return { name: e?.name ?? "" };
+  const [e, sups] = await Promise.all([
+    prisma.employee.findUnique({ where: { id: employeeId }, select: { name: true } }),
+    loadSupervisorsOf(employeeId),
+  ]);
+  return { name: e?.name ?? "", supervisor: supervisorText(sups.map((x) => x.name)) };
 }
 
-/** profile_snapshot JSON → 프로필 (name 만 읽고 예전 snapshot 의 다른 키는 무시, 모양이 다르면 null) */
+/** profile_snapshot JSON → 프로필 (name·supervisor 만 읽고 다른 키는 무시, 모양이 다르면 null) */
 export function parseProfileSnapshot(raw: unknown): PerfProfile | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const name = (raw as Record<string, unknown>).name;
-  return { name: typeof name === "string" ? name : "" };
+  const r = raw as Record<string, unknown>;
+  return {
+    name: typeof r.name === "string" ? r.name : "",
+    ...(typeof r.supervisor === "string" ? { supervisor: r.supervisor } : {}),
+  };
 }
 
-/** 보여 줄 프로필 — 제출 완료 상태이고 snapshot 이 있으면 snapshot, 아니면 현재 직원 정보 */
+/**
+ * 보여 줄 프로필 — 최종 제출 상태이고 snapshot 이 있으면 snapshot(상급자가 없는 예전 snapshot 은 지금 상급자),
+ * 아니면 현재 직원 정보
+ */
 export function pickProfile(
   status: string | null | undefined,
   snapshot: unknown,
   current: PerfProfile
 ): PerfProfile {
   const snap = status === "submitted" ? parseProfileSnapshot(snapshot) : null;
-  return snap ?? current;
+  return snap ? { ...snap, supervisor: snap.supervisor ?? current.supervisor } : current;
 }
 
-/** 양식의 info 칸 값 — period "2026.10.01 ~ 2026.12.31", quarter "2026년 4분기" */
+/** 양식의 info 칸 값 — period "2026.10.01 ~ 2026.12.31", quarter "2026년 4분기", supervisor "KIM, LEE" */
 export function buildPerfInfo(profile: PerfProfile, yq: YearQuarter): PerfInfo {
   return {
     employeeName: profile.name,
     period: `${formatYmdDot(quarterStartYmd(yq))} ~ ${formatYmdDot(quarterEndYmd(yq))}`,
     quarter: quarterLabel(yq.year, yq.quarter),
+    supervisor: profile.supervisor ?? NO_SUPERVISOR_TEXT,
   };
 }
 
@@ -201,6 +317,7 @@ export function buildPerfInfo(profile: PerfProfile, yq: YearQuarter): PerfInfo {
 
 const REVIEW_FINALIZED = "평가가 확정된 기록입니다. 확정을 취소한 뒤 수정하세요.";
 const REVIEW_CONFLICT = "다른 관리자가 먼저 저장했습니다. 다시 불러온 뒤 저장하세요.";
+const REVIEW_STALE = "그 사이 직원이 성과를 다시 제출했습니다. 다시 불러와 새 제출본을 확인한 뒤 확정하세요.";
 
 /** 관리자 세션의 직원 id (없으면 null) */
 export function sessionEmployeeId(session: Session): number | null {
@@ -227,13 +344,14 @@ export function parseBaseUpdatedAt(raw: unknown): Date | null | undefined {
 
 export type ReviewWriteResult =
   | { ok: true; updatedAt: Date }
-  | { ok: false; status: number; error: string; code?: "finalized" | "revision" | "conflict" };
+  | { ok: false; status: number; error: string; code?: "finalized" | "revision" | "conflict" | "stale" };
 
 /**
- * 04 기록 저장 (finalize 면 확정까지 한 번에).
+ * 04 기록 저장 (finalize 면 확정까지 한 번에). 트랜잭션 안에서 성과표 행을 먼저 잠근다.
  * 제출 이력이 있고, 미확정이고, review_updated_at 이 baseUpdatedAt 과 같을 때만 쓰는 조건부 update —
  * 다른 관리자가 그 사이 저장했으면 덮어쓰지 않고 409.
- * 확정은 제출 완료(submitted) 상태에서만 — 수정 요청 중이면 409 (저장은 수정 요청 중에도 된다).
+ * 확정은 최종 제출(submitted) 상태에서만 — 수정 요청 중이면 409 (저장은 수정 요청 중에도 된다).
+ * 확정은 화면이 보던 최종 제출 시각(baseSubmittedAt)이 지금과 같을 때만 — 그 사이 다시 제출됐으면 409(stale).
  */
 export async function writeReview(args: {
   employeeId: number;
@@ -242,13 +360,21 @@ export async function writeReview(args: {
   baseUpdatedAt: Date | null;
   actorId: number | null;
   finalize: boolean;
+  baseSubmittedAt?: Date | null;
 }): Promise<ReviewWriteResult> {
   const { employeeId, yq, content, baseUpdatedAt, actorId, finalize } = args;
   return prisma.$transaction(async (tx) => {
-    const sheet = await tx.perfSheet.findUnique({
+    const found = await tx.perfSheet.findUnique({
       where: { employeeId_year_quarter: { employeeId, ...yq } },
-      select: { id: true, status: true, submittedAt: true, reviewFinalizedAt: true },
+      select: { id: true },
     });
+    if (found) await lockPerfSheet(tx, found.id);
+    const sheet = found
+      ? await tx.perfSheet.findUnique({
+          where: { id: found.id },
+          select: { id: true, status: true, submittedAt: true, reviewFinalizedAt: true },
+        })
+      : null;
     if (!sheet || !sheet.submittedAt) {
       return { ok: false as const, status: 404, error: "아직 제출하지 않은 성과입니다." };
     }
@@ -257,6 +383,9 @@ export async function writeReview(args: {
     }
     const blocked = finalize ? reviewFinalizeBlockReason(sheet.status) : null;
     if (blocked) return { ok: false as const, status: 409, error: blocked, code: "revision" as const };
+    if (finalize && sheet.submittedAt.getTime() !== args.baseSubmittedAt?.getTime()) {
+      return { ok: false as const, status: 409, error: REVIEW_STALE, code: "stale" as const };
+    }
 
     const now = new Date();
     const updated = await tx.perfSheet.updateMany({
@@ -265,8 +394,8 @@ export async function writeReview(args: {
         submittedAt: { not: null },
         reviewFinalizedAt: null,
         reviewUpdatedAt: baseUpdatedAt,
-        // 같은 순간에 들어온 수정 요청과 겹쳐도 둘 중 하나만 성공하게
-        ...(finalize ? { status: "submitted" } : {}),
+        // 같은 순간에 들어온 수정 요청·다시 제출과 겹쳐도 둘 중 하나만 성공하게
+        ...(finalize ? { status: "submitted", submittedAt: sheet.submittedAt } : {}),
       },
       data: {
         reviewContent: content,
@@ -347,25 +476,45 @@ export function keepExistingFiles(content: PerfContent, metas: PerfFileMeta[]): 
   return filterEvidenceFileIds(content, new Set(metas.map((m) => m.id)));
 }
 
-/** 내용이 참조하는 파일 메타만 (응답용) */
-export function referencedFileMetas(content: PerfContent, metas: PerfFileMeta[]): PerfFileMeta[] {
-  const ids = new Set(collectEvidenceFileIds(content));
+/** 내용(여러 개)이 참조하는 파일 메타만 (응답용) */
+export function referencedFileMetas(content: PerfContent | PerfContent[], metas: PerfFileMeta[]): PerfFileMeta[] {
+  const list = Array.isArray(content) ? content : [content];
+  const ids = new Set(list.flatMap((c) => collectEvidenceFileIds(c)));
   return metas.filter((m) => ids.has(m.id));
 }
 
+/** 성과표 내용을 담는 기록(초안·최종 제출) — snapshot 이 성과표 내용인 action */
+export const SHEET_SNAPSHOT_ACTIONS = ["draft_submit", "draft_resubmit", "submit", "resubmit"];
+
+/** 제출된 적 있는 내용(draft_content·submitted_content·기록 snapshot)이 참조하는 파일 id */
+export async function submittedFileIds(
+  sheet: { id: number; draftContent: unknown; submittedContent: unknown },
+  db: Pick<Prisma.TransactionClient, "perfSheetLog"> = prisma
+): Promise<Set<number>> {
+  const logs = await db.perfSheetLog.findMany({
+    where: { sheetId: sheet.id, action: { in: SHEET_SNAPSHOT_ACTIONS } },
+    select: { snapshot: true },
+  });
+  return new Set([
+    ...collectEvidenceFileIds(sanitizeContent(sheet.draftContent)),
+    ...collectEvidenceFileIds(sanitizeContent(sheet.submittedContent)),
+    ...logs.flatMap((l) => collectEvidenceFileIds(sanitizeContent(l.snapshot))),
+  ]);
+}
+
 /**
- * 성과표의 파일 중 content·submitted_content 어디에도 없는 것을 지운다.
+ * 성과표의 파일 중 content·draft_content·submitted_content·기록 snapshot 어디에도 없는 것을 지운다.
  * graceMs 가 있으면 만든 지 그만큼 지난 것만 (null 이면 기간과 상관없이). 지운 개수를 돌려준다.
  */
 export async function cleanupSheetFiles(sheetId: number, graceMs: number | null): Promise<number> {
   const sheet = await prisma.perfSheet.findUnique({
     where: { id: sheetId },
-    select: { content: true, submittedContent: true },
+    select: { id: true, content: true, draftContent: true, submittedContent: true },
   });
   if (!sheet) return 0;
   const keep = new Set([
     ...collectEvidenceFileIds(sanitizeContent(sheet.content)),
-    ...collectEvidenceFileIds(sanitizeContent(sheet.submittedContent)),
+    ...(await submittedFileIds(sheet)),
   ]);
   const { count } = await prisma.perfFile.deleteMany({
     where: {

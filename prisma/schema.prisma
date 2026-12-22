@@ -240,6 +240,11 @@ model Employee {
   perfSheetLogs          PerfSheetLog[] @relation("PerfSheetLogActor")
   perfReviewsUpdated     PerfSheet[]    @relation("PerfSheetReviewUpdatedBy")
   perfReviewsFinalized   PerfSheet[]    @relation("PerfSheetReviewFinalizedBy")
+  // 성과 상급자 지정 — 담당 직원 쪽 / 상급자 쪽 / 지정한 사람, 검토 의견 작성자
+  perfSupervisorsOf      PerfSupervisor[] @relation("PerfSupervisorEmployee")
+  perfSupervising        PerfSupervisor[] @relation("PerfSupervisorSupervisor")
+  perfSupervisorsCreated PerfSupervisor[] @relation("PerfSupervisorCreatedBy")
+  perfFeedbacks          PerfFeedback[]   @relation("PerfFeedbackSupervisor")
 
   @@index([isActive], map: "idx_employees_active")
   @@index([departmentId], map: "idx_employees_department")
@@ -773,6 +778,12 @@ model PerfCycle {
   quarter           Int
   submitStart       DateTime @map("submit_start") @db.Date
   submitEnd         DateTime @map("submit_end") @db.Date
+  // 초안 마감일 — NULL 이면 초안 단계가 없는 회차
+  draftEnd          DateTime? @map("draft_end") @db.Date
+  // 마감 안내(perf_reminder) 보낸 시각 — 회차마다 종류별 1회. 해당 마감일을 바꾸면 NULL 로 되돌린다
+  draftRemindedAt    DateTime? @map("draft_reminded_at") @db.Timestamptz(6)
+  feedbackRemindedAt DateTime? @map("feedback_reminded_at") @db.Timestamptz(6)
+  finalRemindedAt    DateTime? @map("final_reminded_at") @db.Timestamptz(6)
   targetEmployeeIds Int[]    @default([]) @map("target_employee_ids")
   createdById       Int?     @map("created_by")
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -785,7 +796,8 @@ model PerfCycle {
   @@schema("hr")
 }
 
-// 직원별 분기 성과표. content = 작성 중 내용, submitted_content = 마지막 제출본(관리자 열람용).
+// 직원별 분기 성과표. content = 작성 중 내용(본인만), draft_content = 마지막으로 제출한 초안,
+// submitted_content = 마지막 최종 제출본. 상급자·관리자에게는 draft_content·submitted_content 만 보인다.
 model PerfSheet {
   id                    Int       @id @default(autoincrement())
   employeeId            Int       @map("employee_id")
@@ -794,6 +806,9 @@ model PerfSheet {
   formVersion           String    @map("form_version") @db.VarChar(50)
   content               Json      @default("{}")
   submittedContent      Json?     @map("submitted_content")
+  draftContent          Json?     @map("draft_content")
+  draftSubmittedAt      DateTime? @map("draft_submitted_at") @db.Timestamptz(6)
+  draftUpdatedAt        DateTime? @map("draft_updated_at") @db.Timestamptz(6)
   status                String    @default("draft") @db.VarChar(20)
   submittedAt           DateTime? @map("submitted_at") @db.Timestamptz(6)
   revisionReason        String?   @map("revision_reason")
@@ -815,6 +830,7 @@ model PerfSheet {
   reviewFinalizedBy   Employee?      @relation("PerfSheetReviewFinalizedBy", fields: [reviewFinalizedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   logs                PerfSheetLog[]
   files               PerfFile[]
+  feedbacks           PerfFeedback[]
 
   @@unique([employeeId, year, quarter], map: "uk_perf_sheets_emp_period")
   @@index([year, quarter], map: "idx_perf_sheets_period")
@@ -839,13 +855,15 @@ model PerfFile {
   @@schema("hr")
 }
 
-// 성과표 이력 (submit / resubmit / request_revision / review_finalize / review_unfinalize)
+// 성과표 이력 (draft_submit / draft_resubmit / submit / resubmit / feedback_send / feedback_edit /
+// request_revision / review_finalize / review_unfinalize). snapshot = 그 시점의 내용(초안·최종본·검토 의견)
 model PerfSheetLog {
   id              Int      @id @default(autoincrement())
   sheetId         Int      @map("sheet_id")
   action          String   @db.VarChar(30)
   actorEmployeeId Int?     @map("actor_employee_id")
   note            String?
+  snapshot        Json?
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   sheet PerfSheet @relation(fields: [sheetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
@@ -853,5 +871,42 @@ model PerfSheetLog {
 
   @@index([sheetId, createdAt], map: "idx_perf_sheet_logs_sheet")
   @@map("perf_sheet_logs")
+  @@schema("hr")
+}
+
+// 성과 상급자 지정 — 직원 한 명에 여러 명. 상급자는 담당 직원의 제출한 초안·최종본을 보고 검토 의견을 쓴다
+model PerfSupervisor {
+  employeeId   Int      @map("employee_id")
+  supervisorId Int      @map("supervisor_id")
+  createdById  Int?     @map("created_by")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  employee   Employee  @relation("PerfSupervisorEmployee", fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  supervisor Employee  @relation("PerfSupervisorSupervisor", fields: [supervisorId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  createdBy  Employee? @relation("PerfSupervisorCreatedBy", fields: [createdById], references: [id], onDelete: SetNull, onUpdate: NoAction)
+
+  @@id([employeeId, supervisorId], map: "perf_supervisors_pkey")
+  @@index([supervisorId], map: "idx_perf_supervisors_supervisor")
+  @@map("perf_supervisors")
+  @@schema("hr")
+}
+
+// 검토 의견 — 성과표·상급자마다 1건. content = { goalsAndResults, achievements, selfReview }.
+// sent_at NULL = 임시 저장(작성한 상급자만 본다), edited_at = 보낸 뒤 마지막으로 고친 시각
+model PerfFeedback {
+  id           Int       @id @default(autoincrement())
+  sheetId      Int       @map("sheet_id")
+  supervisorId Int       @map("supervisor_id")
+  content      Json      @default("{}")
+  sentAt       DateTime? @map("sent_at") @db.Timestamptz(6)
+  editedAt     DateTime? @map("edited_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  sheet      PerfSheet @relation(fields: [sheetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  supervisor Employee  @relation("PerfFeedbackSupervisor", fields: [supervisorId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([sheetId, supervisorId], map: "uk_perf_feedbacks_sheet_supervisor")
+  @@map("perf_feedbacks")
   @@schema("hr")
 }

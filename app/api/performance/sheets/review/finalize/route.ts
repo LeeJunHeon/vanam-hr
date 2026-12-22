@@ -11,8 +11,9 @@ import {
 
 export const dynamic = "force-dynamic";
 
-// POST /api/performance/sheets/review/finalize — 04 평가 확정 { employeeId, year, quarter, content, baseUpdatedAt }
-// 내용 저장과 확정을 한 번에 (저장과 같은 조건부 update)
+// POST /api/performance/sheets/review/finalize — 04 평가 확정 { employeeId, year, quarter, content, baseUpdatedAt, baseSubmittedAt }
+// 내용 저장과 확정을 한 번에 (저장과 같은 조건부 update). baseSubmittedAt = 화면이 보던 최종 제출 시각 —
+// 그 사이 다시 제출됐으면 옛 제출본을 보고 확정하지 않게 409(code: stale).
 export async function POST(request: NextRequest) {
   try {
     const r = await requireAdmin();
@@ -21,7 +22,8 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => ({}));
     const target = parseReviewTarget(body);
     const baseUpdatedAt = parseBaseUpdatedAt(body?.baseUpdatedAt);
-    if (!target || baseUpdatedAt === undefined) {
+    const baseSubmittedAt = parseBaseUpdatedAt(body?.baseSubmittedAt);
+    if (!target || baseUpdatedAt === undefined || !baseSubmittedAt) {
       return NextResponse.json({ error: "직원과 분기를 올바르게 지정해 주세요." }, { status: 400 });
     }
 
@@ -36,6 +38,7 @@ export async function POST(request: NextRequest) {
       baseUpdatedAt,
       actorId: sessionEmployeeId(r.session),
       finalize: true,
+      baseSubmittedAt,
     });
     if (!result.ok) {
       return NextResponse.json({ error: result.error, code: result.code }, { status: result.status });

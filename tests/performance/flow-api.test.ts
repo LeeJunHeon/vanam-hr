@@ -1,0 +1,565 @@
+// npm run test:perf-flow-api — 초안 → 검토 의견 → 최종 제출 흐름을 실제 route 로 돌리는 테스트.
+// 세션(@/auth)·DB(@/lib/prisma → 메모리 DB)·알림(@/lib/notify → 기록만)만 가짜로 바꾸고 route·lib 판정은 그대로 돈다.
+// 오늘은 node:test 의 가짜 시계로 고정한다.
+import { test, mock, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import type { NextRequest } from "next/server";
+import { createFakeDb } from "./fake-db";
+import { PERF_FORM, formSections, validateForSubmit, type PerfContent, type PerfRow } from "@/lib/performance/form";
+import { FEEDBACK_NOT_SUPERVISOR, FINAL_NEEDS_DRAFT } from "@/lib/performance/rules";
+
+const db = createFakeDb();
+type Sess = { user: { role: string; employeeId: number | null; name?: string; departmentId: null } };
+let session: Sess | null = null;
+const sent: { employeeIds: number[]; type: string; title: string; body: string; linkPage?: string }[] = [];
+
+const fakeModule = (specifier: string, exports: Record<string, unknown>) =>
+  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+fakeModule("@/auth", { auth: async () => session });
+fakeModule("@/lib/prisma", { prisma: db.client });
+fakeModule("@/lib/notify", {
+  createNotifications: async (a: (typeof sent)[number]) => {
+    sent.push(a);
+  },
+});
+
+const { GET: mySheetGet, PUT: mySheetPut } = await import("@/app/api/performance/my/sheet/route");
+const { POST: draftPost } = await import("@/app/api/performance/my/draft/route");
+const { POST: submitPost } = await import("@/app/api/performance/my/submit/route");
+const { GET: sheetsGet } = await import("@/app/api/performance/sheets/route");
+const { PUT: feedbackPut } = await import("@/app/api/performance/sheets/feedback/route");
+const { GET: logGet } = await import("@/app/api/performance/sheet-logs/[id]/route");
+const { GET: statusGet } = await import("@/app/api/performance/cycles/[id]/status/route");
+const { GET: cyclesGet } = await import("@/app/api/performance/cycles/route");
+const { PUT: cyclePut } = await import("@/app/api/performance/cycles/[id]/route");
+const { GET: fileGet } = await import("@/app/api/performance/files/[id]/route");
+const { POST: sweepPost } = await import("@/app/api/internal/sweep-perf-cycles/route");
+const { GET: supervisorsGet, PUT: supervisorsPut } = await import("@/app/api/performance/supervisors/route");
+const { GET: meGet } = await import("@/app/api/me/route");
+const { GET: portalMenusGet } = await import("@/app/api/portal-menus/route");
+
+// ── 사람 ──
+const CEO = 1; // 관리자, 상급자 아님
+const SUP = 2; // 관리자 아닌 상급자 (A·B 담당)
+const OUT = 3; // 아무 권한 없음
+const SUP2 = 4; // A 의 두 번째 상급자
+const A = 10;
+const B = 11;
+const C = 12; // 상급자 없음
+
+const as = (employeeId: number, role = "employee") => {
+  session = { user: { role, employeeId, departmentId: null } };
+};
+const asCeo = () => as(CEO, "ceo");
+
+/** KST 날짜·시각으로 시계 고정 */
+const setNow = (kst: string) => mock.timers.setTime(new Date(`${kst}+09:00`).getTime());
+const ymd = (s: string) => new Date(`${s}T00:00:00Z`);
+
+mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-28T10:00:00+09:00") });
+
+let cycleId = 0;
+beforeEach(() => {
+  db.reset();
+  sent.length = 0;
+  setNow("2026-12-28T10:00:00");
+  for (const [id, name, no] of [
+    [CEO, "CEO", "001"],
+    [SUP, "SONG", "002"],
+    [OUT, "OUT", "003"],
+    [SUP2, "HAN", "004"],
+    [A, "KIM", "010"],
+    [B, "LEE", "011"],
+    [C, "PARK", "012"],
+  ] as const) {
+    db.insert("employee", { id, name, employeeNo: no, isActive: true, isHrOnly: false, departmentId: null });
+  }
+  db.insert("policySetting", { key: "perf_start_quarter", value: "2026-4" });
+  db.insert("perfSupervisor", { employeeId: A, supervisorId: SUP });
+  db.insert("perfSupervisor", { employeeId: A, supervisorId: SUP2 });
+  db.insert("perfSupervisor", { employeeId: B, supervisorId: SUP });
+  db.insert("holiday", { holidayDate: ymd("2026-12-25"), name: "성탄절" });
+  db.insert("holiday", { holidayDate: ymd("2027-01-01"), name: "신정" });
+  cycleId = db.insert("perfCycle", {
+    year: 2026,
+    quarter: 4,
+    submitStart: ymd("2026-12-25"),
+    draftEnd: ymd("2027-01-01"),
+    submitEnd: ymd("2027-01-08"),
+    targetEmployeeIds: [A, B, C],
+  }).id as number;
+});
+
+// ── 호출 도우미 ──
+/** route 핸들러 — 동적 경로는 두 번째 인자로 { params } 를 받는다 */
+type Handler = (...args: never[]) => Promise<Response>;
+
+async function call(
+  handler: Handler,
+  method: string,
+  body?: unknown,
+  query = "",
+  params?: Record<string, string>,
+  headers: Record<string, string> = {}
+) {
+  const req = new Request(`http://localhost/api/x${query}`, {
+    method,
+    headers: { "Content-Type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }) as unknown as NextRequest;
+  const run = handler as unknown as (r: NextRequest, c?: { params: Promise<Record<string, string>> }) => Promise<Response>;
+  const res = await run(req, params ? { params: Promise.resolve(params) } : undefined);
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* 파일 응답 */
+  }
+  return { status: res.status, body: json, text };
+}
+const yq = { year: 2026, quarter: 4 };
+const draft = (content: PerfContent) => call(draftPost, "POST", { ...yq, content });
+const final = (content: PerfContent) => call(submitPost, "POST", { ...yq, content });
+const view = (employeeId: number) => call(sheetsGet, "GET", undefined, `?employeeId=${employeeId}&year=2026&quarter=4`);
+const mine = () => call(mySheetGet, "GET", undefined, "?year=2026&quarter=4");
+const feedback = (employeeId: number, content: Record<string, string>, send: boolean, base: { baseDraftAt: unknown; baseSubmittedAt: unknown }) =>
+  call(feedbackPut, "PUT", { employeeId, ...yq, content, send, ...base });
+const baseOf = (v: { body: Record<string, unknown> }) => ({ baseDraftAt: v.body.baseDraftAt, baseSubmittedAt: v.body.baseSubmittedAt });
+
+/** 최종 제출 검사를 통과하는 내용 */
+function fullContent(): PerfContent {
+  const fill = (fields: (typeof PERF_FORM)[number]["sections"][number]["fields"]): PerfRow => {
+    const row: PerfRow = {};
+    for (const f of fields) {
+      if (f.kind === "info" || f.kind === "computed") continue;
+      if (f.kind === "select") row[f.key] = f.options[f.options.length - 1];
+      else if (f.kind === "number") row[f.key] = String(f.max ?? 1);
+      else if (f.kind === "date") row[f.key] = "2026-12-20";
+      else if (f.kind === "evidence") row[f.key] = { text: "링크", fileIds: [] };
+      else row[f.key] = "내용";
+    }
+    return row;
+  };
+  return Object.fromEntries(
+    formSections(PERF_FORM).map(({ section: s }) => [
+      s.key,
+      s.kind === "table" ? Array.from({ length: s.fixedRows ?? Math.max(1, s.minRows) }, () => fill(s.fields)) : fill(s.fields),
+    ])
+  );
+}
+const PARTIAL = { basic: { department: "연구개발팀" } };
+
+// ── 단계 ──
+
+test("빈 칸이 있어도 초안 제출, 상급자에게 알림(재직자만), 기록에 그때 내용", async () => {
+  db.tables.employee.find((e) => e.id === SUP2)!.isActive = false; // 퇴사한 상급자는 받지 않는다
+  as(A);
+  const r = await draft(PARTIAL);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const sheet = db.tables.perfSheet[0];
+  assert.ok(sheet.draftSubmittedAt instanceof Date);
+  assert.equal(sheet.status, "draft");
+  assert.deepEqual(db.tables.perfSheetLog.map((l) => l.action), ["draft_submit"]);
+  assert.equal((db.tables.perfSheetLog[0].snapshot as PerfContent).basic && true, true);
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].type, sent[0].employeeIds, sent[0].linkPage], ["perf_draft", [SUP], "performance-admin"]);
+  assert.equal(
+    sent[0].body,
+    "KIM 님이 2026년 4분기 성과 초안을 제출했습니다. 최종 마감 1월 8일(금) 전까지 검토 의견을 남겨 주세요."
+  );
+  // 내용이 없으면 초안도 못 낸다
+  as(B);
+  assert.equal((await draft({})).status, 400);
+});
+
+test("초안 전 최종 제출 불가, 같은 내용으로 초안 다시 제출 불가", async () => {
+  as(A);
+  const r = await final(fullContent());
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error, FINAL_NEEDS_DRAFT);
+  assert.equal((await draft(PARTIAL)).status, 200);
+  assert.equal((await draft(PARTIAL)).status, 409);
+  const re = await draft({ basic: { department: "연구개발팀", jobRole: "공정" } });
+  assert.equal(re.status, 200);
+  assert.equal(re.body.action, "draft_resubmit");
+  assert.ok(db.tables.perfSheet[0].draftUpdatedAt instanceof Date);
+});
+
+// ── 권한 ──
+
+test("작성 중 내용은 상급자·관리자에게 안 보이고 제출한 초안만 보인다", async () => {
+  as(A);
+  await draft(PARTIAL);
+  // 초안 뒤에도 계속 고친다 (자동 저장은 content 에만)
+  assert.equal((await call(mySheetPut, "PUT", { ...yq, content: { basic: { department: "작성중비밀" } } })).status, 200);
+  assert.equal((db.tables.perfSheet[0].draftContent as { basic: { department: string } }).basic.department, "연구개발팀");
+  for (const who of [() => as(SUP), asCeo]) {
+    who();
+    const v = await view(A);
+    assert.equal(v.status, 200);
+    assert.ok(!v.text.includes("작성중비밀"));
+    assert.ok(v.text.includes("연구개발팀"));
+  }
+});
+
+test("관리자가 아닌 상급자 — 담당 외 조회 차단, 응답에 04·수정 요청 값 없음", async () => {
+  as(C);
+  await draft(PARTIAL);
+  as(A);
+  await draft(PARTIAL);
+  as(SUP);
+  assert.equal((await view(C)).status, 403);
+  const v = await view(A);
+  assert.equal(v.status, 200);
+  for (const k of ["review", "revisionReason", "revisionRequestedAt", "viewerName"]) assert.ok(!(k in v.body), k);
+  // 현황 — 담당 직원만, 04 배지 없음
+  const st = await call(statusGet, "GET", undefined, "", { id: String(cycleId) });
+  const rows = st.body.rows as Record<string, unknown>[];
+  assert.deepEqual(rows.map((r) => r.employeeId), [A, B]);
+  assert.ok(rows.every((r) => !("reviewStatus" in r)));
+  // 회차 목록 — 기본값·전체 직원 목록 없음, 제출 수는 담당 기준
+  const cy = await call(cyclesGet, "GET");
+  assert.equal(cy.body.defaults, null);
+  assert.deepEqual(cy.body.employees, []);
+  assert.equal((cy.body.cycles as Record<string, unknown>[])[0].targetCount, 2);
+  // 아무 권한 없는 사람은 성과 관리 API 자체가 403
+  as(OUT);
+  assert.equal((await view(A)).status, 403);
+  assert.equal((await call(statusGet, "GET", undefined, "", { id: String(cycleId) })).status, 403);
+  // 상급자 지정은 관리자 전용
+  as(SUP);
+  assert.equal((await call(supervisorsPut, "PUT", { groups: [] })).status, 403);
+});
+
+test("지정 안 된 관리자(대표)는 의견 저장 403, 읽기만", async () => {
+  as(A);
+  await draft(PARTIAL);
+  asCeo();
+  const v = await view(A);
+  assert.equal(v.status, 200);
+  assert.ok("review" in v.body);
+  assert.equal(v.body.canWriteFeedback, false);
+  assert.equal(v.body.feedbackBlockReason, FEEDBACK_NOT_SUPERVISOR);
+  assert.ok(!("myFeedback" in v.body));
+  const r = await feedback(A, { goalsAndResults: "좋음" }, true, baseOf(v));
+  assert.equal(r.status, 403);
+  assert.equal(db.tables.perfFeedback.length, 0);
+});
+
+test("임시 저장 의견은 직원·다른 상급자·관리자에게 안 보이고 알림·기록 없음", async () => {
+  as(A);
+  await draft(PARTIAL);
+  as(SUP);
+  const v = await view(A);
+  const r = await feedback(A, { goalsAndResults: "임시의견" }, false, baseOf(v));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.event, null);
+  assert.equal(sent.filter((n) => n.type === "perf_feedback").length, 0);
+  assert.ok(!db.tables.perfSheetLog.some((l) => String(l.action).startsWith("feedback")));
+  // 본인에게는 보인다
+  assert.ok((await view(A)).text.includes("임시의견"));
+  as(A);
+  assert.ok(!(await mine()).text.includes("임시의견"));
+  as(SUP2); // 같은 직원의 다른 상급자
+  assert.ok(!(await view(A)).text.includes("임시의견"));
+  asCeo();
+  assert.ok(!(await view(A)).text.includes("임시의견"));
+});
+
+test("의견 — 화면이 보던 초안이 바뀌었으면 409(stale), 보내면 직원에게 알림, 그 뒤 초안 다시 제출 불가", async () => {
+  as(A);
+  await draft(PARTIAL);
+  as(SUP);
+  const v = await view(A);
+  as(A);
+  setNow("2026-12-28T11:00:00");
+  await draft({ basic: { department: "바뀜" } });
+  as(SUP);
+  const stale = await feedback(A, { goalsAndResults: "의견" }, true, baseOf(v));
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, "stale");
+  // 셋 다 비우고 보낼 수 없다
+  const v2 = await view(A);
+  assert.equal((await feedback(A, { goalsAndResults: "  " }, true, baseOf(v2))).status, 400);
+  const ok = await feedback(A, { goalsAndResults: "의견", hack: "x" }, true, baseOf(v2));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.event, "send");
+  assert.deepEqual(db.tables.perfFeedback[0].content, { goalsAndResults: "의견", achievements: "", selfReview: "" });
+  const n = sent.filter((x) => x.type === "perf_feedback");
+  assert.deepEqual([n.length, n[0].employeeIds, n[0].linkPage], [1, [A], "my-performance"]);
+  assert.ok(!n[0].body.includes("의견\""));
+  as(A);
+  const me = await mine();
+  assert.equal((me.body.feedbacks as unknown[]).length, 1);
+  assert.equal(me.body.status, "feedback");
+  assert.equal((await draft({ basic: { department: "또 바뀜" } })).status, 409);
+});
+
+test("의견 고치기 — 이전 내용은 기록 snapshot 으로 남고, 같은 내용 저장은 기록·알림 없음", async () => {
+  as(A);
+  await draft(PARTIAL);
+  as(SUP);
+  let v = await view(A);
+  await feedback(A, { goalsAndResults: "처음" }, true, baseOf(v));
+  const before = { logs: db.tables.perfSheetLog.length, sent: sent.length };
+  v = await view(A);
+  const same = await feedback(A, { goalsAndResults: "처음 " }, false, baseOf(v));
+  assert.equal(same.status, 200);
+  assert.equal(same.body.changed, false);
+  assert.deepEqual({ logs: db.tables.perfSheetLog.length, sent: sent.length }, before);
+  setNow("2026-12-28T13:10:00");
+  const edit = await feedback(A, { goalsAndResults: "고침" }, false, baseOf(v));
+  assert.equal(edit.body.event, "edit");
+  assert.ok(db.tables.perfFeedback[0].editedAt instanceof Date);
+  const logs = db.tables.perfSheetLog.filter((l) => String(l.action).startsWith("feedback"));
+  assert.deepEqual(logs.map((l) => l.action), ["feedback_send", "feedback_edit"]);
+  assert.equal((logs[0].snapshot as Record<string, string>).goalsAndResults, "처음");
+  assert.equal(sent.filter((x) => x.type === "perf_feedback").length, 2);
+  // 직원은 옛 의견을 "내용 보기"로 연다 — 진행 기록에 viewable
+  as(A);
+  const me = await mine();
+  const old = (me.body.logs as { id: number; action: string; viewable: boolean }[]).find((l) => l.action === "feedback_send")!;
+  assert.equal(old.viewable, true);
+  const snap = await call(logGet, "GET", undefined, "", { id: String(old.id) });
+  assert.equal(snap.status, 200);
+  assert.equal((snap.body.content as Record<string, string>).goalsAndResults, "처음");
+  // 담당이 아닌 사람은 못 본다
+  as(OUT);
+  assert.equal((await call(logGet, "GET", undefined, "", { id: String(old.id) })).status, 404);
+});
+
+test("최종 제출 — 의견 안 쓴 상급자가 있어도 된다, 마감 전 스스로 다시 제출은 알림 없이 기록만", async () => {
+  as(A);
+  const content = fullContent();
+  assert.deepEqual(validateForSubmit(content), []);
+  await draft(content);
+  sent.length = 0;
+  const r = await final(content);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(sent.map((n) => [n.type, n.employeeIds]), [["perf_final", [SUP, SUP2]]]);
+  // profile_snapshot 에 상급자 이름
+  assert.equal((db.tables.perfSheet[0].profileSnapshot as Record<string, string>).supervisor, "SONG, HAN");
+  // 마감 전 — 고쳐서 다시 제출 (자동 저장도 된다)
+  assert.equal((await call(mySheetPut, "PUT", { ...yq, content: { ...content, reflection: { a: 1 } } })).status, 200);
+  const before = db.tables.perfSheet[0].submittedContent;
+  assert.deepEqual(db.tables.perfSheet[0].submittedContent, before); // 다시 제출 전까지 이전 제출본 유효
+  sent.length = 0;
+  assert.equal((await final(content)).status, 200);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(db.tables.perfSheetLog.map((l) => l.action), ["draft_submit", "submit", "resubmit"]);
+  // 마감 뒤에는 잠긴다
+  setNow("2027-01-09T09:00:00");
+  assert.equal((await final(content)).status, 409);
+  assert.equal((await call(mySheetPut, "PUT", { ...yq, content })).status, 409);
+});
+
+test("04 확정 뒤에는 잠기고, 직원 응답에 04 확정 기록이 없다", async () => {
+  as(A);
+  const content = fullContent();
+  await draft(content);
+  await final(content);
+  const sheet = db.tables.perfSheet[0];
+  sheet.reviewFinalizedAt = new Date();
+  sheet.reviewContent = { meeting: { evaluator: "CEO" } };
+  db.insert("perfSheetLog", { sheetId: sheet.id, action: "review_finalize", actorEmployeeId: CEO });
+  const me = await mine();
+  assert.ok(!(me.body.logs as { action: string }[]).some((l) => l.action.startsWith("review_")));
+  assert.ok(!me.text.includes("reviewFinalizedAt") && !me.text.includes("reviewContent"));
+  assert.equal((me.body.access as { canEdit: boolean }).canEdit, false);
+  assert.equal((await final(content)).status, 409);
+  // 상급자 의견도 잠긴다
+  as(SUP);
+  const v = await view(A);
+  assert.equal(v.body.canWriteFeedback, false);
+  assert.equal((await feedback(A, { goalsAndResults: "x" }, true, baseOf(v))).status, 409);
+});
+
+test("초안 단계 없는 회차 — 초안 없이 한 번 제출, 검토 의견은 똑같이 된다", async () => {
+  db.tables.perfCycle[0].draftEnd = null;
+  as(A);
+  assert.equal((await final(fullContent())).status, 200);
+  assert.equal((await draft(PARTIAL)).status, 409);
+  as(SUP);
+  const v = await view(A);
+  assert.equal(v.status, 200);
+  assert.equal((await feedback(A, { selfReview: "확인" }, true, baseOf(v))).status, 200);
+});
+
+// ── 증빙 파일 ──
+
+test("파일 — 상급자는 제출된 내용이 참조하는 파일만, 작성 중에만 붙인 파일은 404", async () => {
+  as(A);
+  await draft(PARTIAL);
+  const sheet = db.tables.perfSheet[0];
+  const f1 = db.insert("perfFile", { sheetId: sheet.id, fileName: "a.pdf", mimeType: "application/pdf", fileSize: 3, fileData: Buffer.from("abc") });
+  const f2 = db.insert("perfFile", { sheetId: sheet.id, fileName: "b.pdf", mimeType: "application/pdf", fileSize: 3, fileData: Buffer.from("def") });
+  sheet.draftContent = { goals: [{ goal: "목표", evidence: { text: "", fileIds: [f1.id] } }] };
+  sheet.content = { goals: [{ goal: "목표", evidence: { text: "", fileIds: [f1.id, f2.id] } }] };
+  as(SUP);
+  assert.equal((await call(fileGet, "GET", undefined, "", { id: String(f1.id) })).status, 200);
+  assert.equal((await call(fileGet, "GET", undefined, "", { id: String(f2.id) })).status, 404);
+  as(OUT);
+  assert.equal((await call(fileGet, "GET", undefined, "", { id: String(f1.id) })).status, 404);
+  as(A);
+  assert.equal((await call(fileGet, "GET", undefined, "", { id: String(f2.id) })).status, 200);
+});
+
+// ── 회차 설정: 이미 열린 회차에 초안 마감 넣기 (추가 2) ──
+
+const putCycle = (o: Record<string, unknown>) =>
+  call(
+    cyclePut,
+    "PUT",
+    { submitStart: "2026-12-25", submitEnd: "2027-01-08", targetEmployeeIds: [A, B, C], ...o },
+    "",
+    { id: String(cycleId) }
+  );
+
+test("초안 마감을 처음 넣으면 재직 대상자 전원에게 일정 안내 1회, 작성 중 내용은 그대로", async () => {
+  db.tables.perfCycle[0].draftEnd = null;
+  db.tables.employee.find((e) => e.id === C)!.isActive = false;
+  as(A);
+  await call(mySheetPut, "PUT", { ...yq, content: PARTIAL });
+  asCeo();
+  const r = await putCycle({ draftEnd: "2027-01-01" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].type, sent[0].employeeIds, sent[0].title], ["perf_open", [A, B], "2026년 4분기 성과 제출 일정 안내"]);
+  assert.match(sent[0].body, /초안 마감 1월 1일\(금\), 최종 마감 1월 8일\(금\)/);
+  // 날짜만 다시 바꾸면 보내지 않고, 마감 안내는 다시 보낼 수 있게 되돌린다
+  db.tables.perfCycle[0].draftRemindedAt = new Date();
+  db.tables.perfCycle[0].finalRemindedAt = new Date();
+  assert.equal((await putCycle({ draftEnd: "2026-12-31" })).status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(db.tables.perfCycle[0].draftRemindedAt, null);
+  assert.ok(db.tables.perfCycle[0].finalRemindedAt instanceof Date);
+  // 있는 초안 마감은 지울 수 없다
+  assert.equal((await putCycle({ draftEnd: null })).status, 400);
+  // 작성 중 내용은 그대로 이어서 쓴다
+  as(A);
+  const me = await mine();
+  assert.equal((me.body.content as { basic: { department: string } }).basic.department, "연구개발팀");
+  assert.equal((me.body.access as { canSubmitDraft: boolean }).canSubmitDraft, true);
+});
+
+test("이미 최종 제출한 직원이 있으면 초안 마감을 넣을 수 없고 그 이름을 알려 준다", async () => {
+  db.tables.perfCycle[0].draftEnd = null;
+  as(B);
+  assert.equal((await final(fullContent())).status, 200);
+  sent.length = 0;
+  asCeo();
+  const r = await putCycle({ draftEnd: "2027-01-01" });
+  assert.equal(r.status, 409);
+  assert.match(String(r.body.error), /이미 최종 제출한 직원이 있어 초안 마감을 넣을 수 없습니다: LEE/);
+  assert.equal(db.tables.perfCycle[0].draftEnd, null);
+  assert.equal(sent.length, 0);
+});
+
+test("초안 제출 이력이 있으면 대상자에서 뺄 수 없다", async () => {
+  as(A);
+  await draft(PARTIAL);
+  asCeo();
+  const r = await putCycle({ draftEnd: "2027-01-01", targetEmployeeIds: [B, C] });
+  assert.equal(r.status, 409);
+  assert.match(String(r.body.error), /KIM/);
+});
+
+// ── 마감 안내 스윕 ──
+
+const sweep = () =>
+  call(sweepPost, "POST", undefined, "", undefined, { Authorization: `Bearer ${process.env.INTERNAL_API_TOKEN}` });
+
+test("마감 안내 — 초안 마감 직전 근무일에 안 낸 재직 대상자에게, 두 번 불러도 한 번, 자동 생성이 꺼져 있어도", async () => {
+  process.env.INTERNAL_API_TOKEN = "test-token";
+  db.insert("policySetting", { key: "perf_auto_enabled", value: "false" });
+  as(A);
+  await draft(PARTIAL); // A 는 냈다
+  sent.length = 0;
+  setNow("2026-12-31T09:30:00");
+  const r1 = await sweep();
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.enabled, false); // 기존 응답 필드 유지
+  assert.ok("created" in r1.body && "skipped" in r1.body);
+  assert.deepEqual((r1.body.reminders as { sent: { kind: string }[] }).sent.map((s) => s.kind), ["draft"]);
+  assert.deepEqual(sent.map((n) => [n.type, n.employeeIds[0], n.linkPage]), [
+    ["perf_reminder", B, "my-performance"],
+    ["perf_reminder", C, "my-performance"],
+  ]);
+  assert.equal(sent[0].body, "LEE 님, 2026년 4분기 성과 초안 마감은 1월 1일(금)입니다. 내 성과에서 초안을 제출해 주세요.");
+  await sweep();
+  assert.equal(sent.length, 2);
+});
+
+test("마감 안내 — 초안 마감 다음 근무일에 의견 안 보낸 상급자에게 묶어서 1통, 최종 마감 직전 근무일", async () => {
+  process.env.INTERNAL_API_TOKEN = "test-token";
+  as(A);
+  await draft(PARTIAL);
+  as(B);
+  await draft(PARTIAL);
+  as(SUP2);
+  const v = await view(A);
+  await feedback(A, { goalsAndResults: "의견" }, true, baseOf(v));
+  sent.length = 0;
+  setNow("2027-01-04T09:00:00");
+  await sweep();
+  const fb = sent.filter((n) => n.type === "perf_reminder");
+  assert.deepEqual(fb.map((n) => [n.employeeIds, n.linkPage]), [[[SUP], "performance-admin"]]);
+  assert.match(fb[0].body, /2건/);
+  assert.match(fb[0].body, /KIM/);
+  assert.match(fb[0].body, /LEE/);
+  assert.ok(!fb[0].body.includes("의견\""));
+  sent.length = 0;
+  setNow("2027-01-07T09:00:00");
+  await sweep();
+  assert.deepEqual(sent.map((n) => n.employeeIds[0]).sort(), [A, B, C]);
+  assert.ok(sent.every((n) => n.linkPage === "my-performance"));
+});
+
+// ── 상급자 지정·메뉴 ──
+
+test("상급자 지정 — 관리자만, 검사 뒤 바뀐 쌍만 저장, 마지막으로 바꾼 사람 기록", async () => {
+  asCeo();
+  const g = await call(supervisorsGet, "GET");
+  assert.equal(g.status, 200);
+  // A(SUP·SUP2) / B(SUP) 는 상급자 구성이 달라 두 그룹
+  assert.deepEqual(g.body.groups, [
+    { supervisorIds: [SUP, SUP2], employeeIds: [A] },
+    { supervisorIds: [SUP], employeeIds: [B] },
+  ]);
+  assert.ok((g.body.unassignedIds as number[]).includes(C));
+  assert.equal(g.body.changedBy, null);
+  const bad = await call(supervisorsPut, "PUT", { groups: [{ supervisorIds: [C], employeeIds: [C] }] });
+  assert.equal(bad.status, 400);
+  assert.match(String(bad.body.error), /본인을 본인 상급자로/);
+  const ok = await call(supervisorsPut, "PUT", {
+    groups: [
+      { supervisorIds: [SUP], employeeIds: [A, B] },
+      { supervisorIds: [A], employeeIds: [C] }, // 다른 그룹의 담당 직원도 상급자가 될 수 있다
+    ],
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const pairs = db.tables.perfSupervisor.map((p) => `${p.employeeId}-${p.supervisorId}`).sort();
+  assert.deepEqual(pairs, [`${A}-${SUP}`, `${B}-${SUP}`, `${C}-${A}`].sort());
+  assert.equal(db.tables.perfSupervisor.find((p) => p.employeeId === C)?.createdById, CEO);
+  assert.equal((ok.body.changedBy as { name: string }).name, "CEO");
+  // 지정이 바뀌면 바로 따른다 — SUP2 는 이제 A 를 못 본다
+  as(SUP2);
+  assert.equal((await view(A)).status, 403);
+});
+
+test("/api/me·포털 메뉴 — 담당 직원이 있는 상급자에게만 성과 관리", async () => {
+  as(SUP);
+  assert.equal((await call(meGet, "GET")).body.isPerfSupervisor, true);
+  const menus = await call(portalMenusGet, "GET");
+  const items = menus.body.menus as { page: string; adminOnly: boolean }[];
+  const perf = items.find((i) => i.page === "performance-admin");
+  assert.ok(perf, menus.text);
+  assert.equal(perf.adminOnly, false);
+  as(OUT);
+  assert.equal((await call(meGet, "GET")).body.isPerfSupervisor, false);
+  // 담당 직원이 모두 퇴사하면 상급자가 아니다
+  for (const e of db.tables.employee) if (e.id === A || e.id === B) e.isActive = false;
+  as(SUP);
+  assert.equal((await call(meGet, "GET")).body.isPerfSupervisor, false);
+});

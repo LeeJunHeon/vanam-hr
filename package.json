@@ -13,6 +13,8 @@
     "test:perf-open": "node --import tsx --test tests/performance/open-notify.test.ts",
     "test:perf-auto": "node --import tsx --test tests/performance/auto-cycle-plan.test.ts",
     "test:perf-review": "node --import tsx --experimental-test-module-mocks --test tests/performance/review-finalize.test.ts",
+    "test:perf-flow-rules": "node --import tsx --test tests/performance/flow-rules.test.ts",
+    "test:perf-flow-api": "node --import tsx --experimental-test-module-mocks --test tests/performance/flow-api.test.ts",
     "test:half-day": "node --import tsx --experimental-test-module-mocks --test tests/half-day/half-day.test.ts tests/half-day/retime-api.test.ts tests/half-day/create-request.test.ts",
     "test:my-shift": "node --import tsx --experimental-test-module-mocks --test tests/my-shift/effective-date.test.ts tests/my-shift/plan.test.ts",
     "test:late-penalty": "node --import tsx --experimental-test-module-mocks --test tests/late-penalty/late-penalty.test.ts",

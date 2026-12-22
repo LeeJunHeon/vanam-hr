@@ -1,14 +1,17 @@
 import { NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
 import { runPerfAutoCycleSweep } from "@/lib/performance/auto-cycle";
+import { runPerfReminderSweep } from "@/lib/performance/flow-notify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// POST /api/internal/sweep-perf-cycles — 분기 성과 회차 자동 생성 스윕 (lib/performance/auto-cycle).
+// POST /api/internal/sweep-perf-cycles — 분기 성과 회차 자동 생성 스윕 (lib/performance/auto-cycle)
+// + 그다음 마감 안내(perf_reminder) 스윕 (lib/performance/flow-notify, 자동 생성이 꺼져 있어도 돈다).
 // aggregator 가 KST 09~18시에 한 시간에 한 번 부른다. 머신-투-머신(내부 시스템 전용).
 // 인증: Authorization: Bearer <INTERNAL_API_TOKEN>. acting-user 불필요.
-// 응답: enabled, created(만든 회차), skipped(건너뛴 분기와 사유), error(처리 실패 문구, 없으면 null).
+// 응답: enabled, created(만든 회차), skipped(건너뛴 분기와 사유), error(자동 생성 실패·설정 오류 문구, 없으면 null),
+//       reminders { sent(보낸 마감 안내: 회차·종류·받은 사람 수), error }.
 
 function safeStringEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -28,5 +31,6 @@ export async function POST(request: Request) {
   }
 
   const r = await runPerfAutoCycleSweep();
-  return NextResponse.json({ ok: r.error === null, ...r });
+  const reminders = await runPerfReminderSweep();
+  return NextResponse.json({ ok: r.error === null, ...r, reminders });
 }

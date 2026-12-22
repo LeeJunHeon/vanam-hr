@@ -1,23 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
-import { Prisma } from "@/app/generated/prisma/client";
 import { requireSession } from "@/lib/auth-helpers";
-import { PERF_FORM_VERSION, sanitizeContent, validateForSubmit } from "@/lib/performance/form";
-import { checkQuarter, getSheetAccess, parseYearQuarter } from "@/lib/performance/rules";
+import { checkQuarter, parseYearQuarter } from "@/lib/performance/rules";
 import {
   cleanupSheetFiles,
-  cycleDates,
-  keepExistingFiles,
-  loadEmployeeProfile,
-  loadSheetFileMetas,
   loadStartQuarter,
   perfTodayYmd,
   requireEmployeeId,
 } from "@/lib/performance/server";
+import { submitSheet } from "@/lib/performance/sheet-flow";
+import { notifyFinalSubmitted } from "@/lib/performance/flow-notify";
 
 export const dynamic = "force-dynamic";
 
-// POST /api/performance/my/submit — 제출 { year, quarter, content }
+// POST /api/performance/my/submit — 최종 제출 { year, quarter, content }
+// 초안 단계가 있는 회차는 초안을 낸 뒤에만. 최종 마감 전이면 고쳐서 다시 제출할 수 있다(04 확정 전).
+// 처음 제출이면 상급자에게, 수정 요청 뒤 다시 제출이면 상급자와 요청한 관리자에게 알린다(스스로 다시 낸 것은 알리지 않음).
 export async function POST(request: NextRequest) {
   try {
     const sessionR = await requireSession();
@@ -35,93 +32,29 @@ export async function POST(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
 
-    // 제출 순간의 프로필 — profile_snapshot 에 저장 (다시 제출하면 갱신)
-    const profile = await loadEmployeeProfile(employeeId);
-
-    const result = await prisma.$transaction(async (tx) => {
-      const [sheet, cycle] = await Promise.all([
-        tx.perfSheet.findUnique({
-          where: { employeeId_year_quarter: { employeeId, ...yq } },
-          select: { id: true, status: true },
-        }),
-        tx.perfCycle.findUnique({ where: { year_quarter: yq } }),
-      ]);
-      const access = getSheetAccess({
-        ...yq,
-        todayYmd,
-        sheetStatus: sheet?.status ?? null,
-        cycle: cycle ? cycleDates(cycle) : null,
-        isTarget: cycle ? cycle.targetEmployeeIds.includes(employeeId) : false,
-      });
-      if (!access.canSubmit) {
-        return { kind: "conflict" as const, error: access.reason ?? "제출할 수 없습니다." };
-      }
-      // 받은 배열 그대로 검증 — 오류 행 번호가 화면 번호와 같게 (검증 안에서 칸별로 정리한다)
-      const errors = validateForSubmit(body?.content);
-      if (errors.length > 0) return { kind: "invalid" as const, errors };
-
-      // 증빙 파일 id 는 이 성과표의 파일로 거른다 (새로 만드는 경우는 파일이 없으므로 모두 빠진다)
-      const metas = sheet ? await loadSheetFileMetas(sheet.id, tx) : [];
-      const content = keepExistingFiles(sanitizeContent(body?.content), metas);
-
-      const now = new Date();
-      const json = content as Prisma.InputJsonObject;
-      const data = {
-        formVersion: PERF_FORM_VERSION,
-        content: json,
-        submittedContent: json,
-        profileSnapshot: { ...profile } as Prisma.InputJsonObject,
-        status: "submitted",
-        submittedAt: now,
-        updatedAt: now,
-      };
-      let sheetId: number;
-      if (sheet) {
-        // 동시 제출 방지 — 아직 제출 상태가 아닐 때만
-        const updated = await tx.perfSheet.updateMany({
-          where: { id: sheet.id, status: { not: "submitted" } },
-          data,
-        });
-        if (updated.count === 0) {
-          return { kind: "conflict" as const, error: "이미 제출한 성과입니다." };
-        }
-        sheetId = sheet.id;
-      } else {
-        const created = await tx.perfSheet.create({
-          data: { employeeId, ...yq, ...data },
-          select: { id: true },
-        });
-        sheetId = created.id;
-      }
-      await tx.perfSheetLog.create({
-        data: {
-          sheetId,
-          action: sheet?.status === "revision" ? "resubmit" : "submit",
-          actorEmployeeId: employeeId,
-        },
-      });
-      return { kind: "ok" as const, submittedAt: now, sheetId };
-    });
-
+    const result = await submitSheet("final", employeeId, yq, body?.content, todayYmd);
     if (result.kind === "conflict") {
       return NextResponse.json({ error: result.error }, { status: 409 });
     }
     if (result.kind === "invalid") {
-      return NextResponse.json(
-        { error: "입력하지 않은 항목이 있습니다.", errors: result.errors },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: result.error, errors: result.errors ?? [] }, { status: 400 });
     }
-    // 제출본에 없는 이 성과표의 파일은 기간과 상관없이 지운다 — 실패해도 제출 응답은 그대로
+    // 제출한 내용·기록 어디에도 없는 이 성과표의 파일은 기간과 상관없이 지운다 — 실패해도 제출 응답은 그대로
     try {
       await cleanupSheetFiles(result.sheetId, null);
     } catch (e) {
       console.error("[performance] 증빙 파일 정리 실패:", e);
     }
+    // 알림 실패가 제출을 되돌리지 않는다 (함수 안에서 로그만)
+    await notifyFinalSubmitted(
+      { sheetId: result.sheetId, employeeId, ...yq },
+      result.priorStatus,
+      result.revisionRequestedById
+    );
 
     return NextResponse.json({
       status: "submitted",
-      submittedAt: result.submittedAt.toISOString(),
+      submittedAt: result.at.toISOString(),
     });
   } catch (error) {
     console.error("POST /api/performance/my/submit error:", error);

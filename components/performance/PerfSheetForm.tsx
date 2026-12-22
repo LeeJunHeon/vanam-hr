@@ -38,10 +38,30 @@ import {
 import { SHEET_STATUS_META, formatYmdDot, type SheetStatus } from "@/lib/performance/rules";
 
 // 분기 성과표 렌더러 — lib/performance/form.ts 의 양식 정의(부분 → 섹션 → 칸)를 읽어 그린다.
-// readOnly 하나로 편집(내 성과) / 열람(제출 미리보기·관리자 열람) 겸용.
+// readOnly 하나로 편집(내 성과) / 열람(제출 미리보기·성과 관리 열람) 겸용.
 
 const INPUT_CLS =
   "w-full px-2.5 py-2 border border-gray-200 rounded-lg text-sm bg-white outline-none focus:ring-2 focus:ring-blue-200";
+
+// 넓은 화면 표 안 — 상자 테두리 없이 칸(td) 자체가 입력칸이다. 가로·세로선은 td 가 그리고,
+// 같은 줄 높이는 표가 맞춘다. 모든 칸의 내용은 위 여백 8px + 줄 높이 20px 로 첫 줄 높이가 같다.
+const TABLE_INPUT_CLS =
+  "w-full px-2.5 py-2 bg-transparent text-sm leading-5 outline-none border-0 rounded-none break-keep [overflow-wrap:anywhere]";
+const TABLE_TEXT_CLS = "px-2.5 py-2 text-sm leading-5 break-keep [overflow-wrap:anywhere]";
+/** 표 안 한 줄 칸 높이 = 위아래 여백 16 + 줄 높이 20 (테두리 없음) */
+const TABLE_LINE_H = "h-9";
+const TABLE_CELL_LINE = "border-b border-r last:border-r-0 border-gray-200";
+const TABLE_CELL_FOCUS = "focus-within:ring-2 focus-within:ring-inset focus-within:ring-blue-400";
+
+/** 칸의 빈 곳을 누르면 그 칸의 입력에 커서 — 파일 칩·버튼·선택 상자·링크를 누른 경우는 그대로 둔다 */
+function focusCellInput(e: React.MouseEvent<HTMLTableCellElement>) {
+  const target = e.target as HTMLElement;
+  if (target.closest("a, button, select, input, textarea, label")) return;
+  const input = e.currentTarget.querySelector<HTMLElement>("textarea, input:not([type=file]), select");
+  if (!input) return;
+  e.preventDefault();
+  input.focus();
+}
 
 // 한 줄 칸 높이 = 줄 높이 20 + 위아래 padding 16 + border 2. 브라우저마다 select 기본 높이가 달라(크롬 40px)
 // select·숫자·날짜 칸을 여기에 고정해 빈 AutoTextarea(한 줄, 38px)와 정확히 맞춘다.
@@ -107,11 +127,13 @@ function InfoBox({ value }: { value: string | undefined }) {
 }
 
 /** 읽기 전용 칸 값 */
-function ReadOnlyValue({ field, row }: { field: PerfField; row: PerfRow }) {
+function ReadOnlyValue({ field, row, table }: { field: PerfField; row: PerfRow; table?: boolean }) {
   const v = row[field.key];
-  const empty = <div className="px-1 py-1 text-sm text-gray-300">-</div>;
+  const empty = <div className={table ? `${TABLE_TEXT_CLS} text-gray-300` : "px-1 py-1 text-sm text-gray-300"}>-</div>;
   if (v == null || (typeof v === "string" && v.trim() === "")) return empty;
-  const base = "px-1 py-1 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]";
+  const base = table
+    ? `${TABLE_TEXT_CLS} whitespace-pre-wrap`
+    : "px-1 py-1 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]";
   const text = String(v);
   switch (field.kind) {
     case "date":
@@ -203,15 +225,17 @@ function FileChip({ meta, onRemove }: { meta: PerfFileMeta; onRemove?: () => voi
 }
 
 /** 읽기 전용 증빙 — 링크(http/https 면 새 탭) 또는 글자 + 파일 칩. 둘 다 없으면 "-" */
-function EvidenceView({ value }: { value: PerfCellValue | undefined }) {
+function EvidenceView({ value, table }: { value: PerfCellValue | undefined; table?: boolean }) {
   const { files } = useContext(EvidenceContext);
   const v = toEvidence(value);
   const metas = v.fileIds.map((id) => files[id]).filter((m): m is PerfFileMeta => !!m);
-  if (!v.text && metas.length === 0) return <div className="px-1 py-1 text-sm text-gray-300">-</div>;
+  if (!v.text && metas.length === 0) {
+    return <div className={table ? `${TABLE_TEXT_CLS} text-gray-300` : "px-1 py-1 text-sm text-gray-300"}>-</div>;
+  }
   return (
-    <div className="px-1 py-1 space-y-1">
+    <div className={table ? "px-2.5 py-2 space-y-1" : "px-1 py-1 space-y-1"}>
       {v.text && (
-        <div className="text-sm text-gray-800 whitespace-pre-wrap [overflow-wrap:anywhere]">
+        <div className="text-sm leading-5 text-gray-800 whitespace-pre-wrap break-keep [overflow-wrap:anywhere]">
           {isHttpUrl(v.text) ? (
             <a href={v.text} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">
               {v.text}
@@ -239,12 +263,15 @@ function EvidenceInput({
   onValueChange,
   sectionKey,
   rowIndex,
+  table,
 }: {
   field: PerfField;
   value: PerfCellValue | undefined;
   onValueChange: (next: PerfEvidenceValue) => void;
   sectionKey: string;
   rowIndex: number | null;
+  /** 넓은 화면 표 안 — 입력은 칸 자체, [파일 첨부]·칩은 같은 칸 안 입력 아래 */
+  table?: boolean;
 }) {
   const { files, upload, addFile } = useContext(EvidenceContext);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -295,17 +322,18 @@ function EvidenceInput({
   };
 
   return (
-    <div className="space-y-1.5">
+    <div className={table ? "pb-2 space-y-1.5" : "space-y-1.5"}>
       <AutoTextarea
         value={v.text}
         onChange={(text) => onValueChange({ ...v, text })}
         placeholder={field.placeholder}
         maxLength={fieldMaxLength(field) ?? 0}
         singleLine
-        className={INPUT_CLS}
+        className={table ? TABLE_INPUT_CLS : INPUT_CLS}
+        counterClassName={table ? "px-2.5" : ""}
       />
       {(upload || metas.length > 0) && (
-        <div className="flex flex-wrap items-center gap-1">
+        <div className={`flex flex-wrap items-center gap-1 ${table ? "px-2.5" : ""}`}>
           {metas.map((m) => (
             <FileChip
               key={m.id}
@@ -337,7 +365,7 @@ function EvidenceInput({
           )}
         </div>
       )}
-      {error && <p className="text-[11px] text-rose-600">{error}</p>}
+      {error && <p className={`text-[11px] text-rose-600 ${table ? "px-2.5" : ""}`}>{error}</p>}
     </div>
   );
 }
@@ -350,6 +378,7 @@ function Cell({
   onChange,
   info,
   compact,
+  table,
   sectionKey,
   rowIndex,
 }: {
@@ -358,8 +387,10 @@ function Cell({
   readOnly: boolean;
   onChange: (key: string, value: PerfCellValue) => void;
   info?: PerfInfo;
-  /** 표 안(행 높이 낮게) */
+  /** 표 행(넓은 화면 표·모바일 카드) — 빈 글 칸을 한 줄에서 시작 */
   compact?: boolean;
+  /** 넓은 화면 표 안 — 테두리 없는 입력(칸 자체가 입력칸) */
+  table?: boolean;
   /** 칸 위치 — 증빙 업로드가 끝난 뒤 최신 내용에 파일 id 를 더할 때 쓴다 (fields 섹션은 rowIndex null) */
   sectionKey: string;
   rowIndex: number | null;
@@ -367,7 +398,7 @@ function Cell({
   if (field.kind === "info") return <InfoBox value={info?.[field.source]} />;
   if (field.kind === "evidence") {
     return readOnly ? (
-      <EvidenceView value={row[field.key]} />
+      <EvidenceView value={row[field.key]} table={table} />
     ) : (
       <EvidenceInput
         field={field}
@@ -375,16 +406,25 @@ function Cell({
         onValueChange={(next) => onChange(field.key, next)}
         sectionKey={sectionKey}
         rowIndex={rowIndex}
+        table={table}
       />
     );
   }
   if (field.kind === "computed") {
-    return <div className="px-1 py-2 text-sm font-semibold text-gray-700 tabular-nums">{field.compute(row)}</div>;
+    return (
+      <div className={`${table ? TABLE_TEXT_CLS : "px-1 py-2 text-sm"} font-semibold text-gray-700 tabular-nums`}>
+        {field.compute(row)}
+      </div>
+    );
   }
-  if (readOnly) return <ReadOnlyValue field={field} row={row} />;
+  if (readOnly) return <ReadOnlyValue field={field} row={row} table={table} />;
 
   const value = row[field.key] == null ? "" : String(row[field.key]);
-  const ariaLabel = field.hideLabel ? field.label : undefined;
+  // 표 머리글이 이름표 — 표 안 입력에는 칸 이름을 읽어 주게 한다
+  const ariaLabel = field.hideLabel || table ? field.label : undefined;
+  const inputCls = table ? TABLE_INPUT_CLS : INPUT_CLS;
+  const lineH = table ? TABLE_LINE_H : SINGLE_LINE_H;
+  const counterCls = table ? "px-2.5 pb-1.5" : "";
   switch (field.kind) {
     case "select":
       return (
@@ -392,7 +432,7 @@ function Cell({
           value={value}
           onChange={(e) => onChange(field.key, e.target.value)}
           aria-label={ariaLabel}
-          className={`${INPUT_CLS} ${SINGLE_LINE_H} py-0`}
+          className={`${inputCls} ${lineH} py-0`}
         >
           {field.defaultValue == null && <option value="">선택</option>}
           {field.options.map((o) => (
@@ -412,7 +452,7 @@ function Cell({
             onChange={(e) => onChange(field.key, e.target.value)}
             placeholder={field.placeholder}
             aria-label={ariaLabel}
-            className={`${INPUT_CLS} ${SINGLE_LINE_H} tabular-nums ${field.suffix ? "pr-7" : ""}`}
+            className={`${inputCls} ${lineH} tabular-nums ${field.suffix ? "pr-7" : ""}`}
           />
           {field.suffix && (
             <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-gray-400">
@@ -428,7 +468,7 @@ function Cell({
           value={value}
           onChange={(e) => onChange(field.key, e.target.value)}
           aria-label={ariaLabel}
-          className={`${INPUT_CLS} ${SINGLE_LINE_H} py-0 tabular-nums`}
+          className={`${inputCls} ${lineH} py-0 tabular-nums ${table ? "pl-2 pr-1" : ""}`}
         />
       );
     case "textarea":
@@ -440,7 +480,8 @@ function Cell({
           placeholder={field.placeholder}
           maxLength={fieldMaxLength(field) ?? 0}
           minRows={compact ? 1 : 3}
-          className={INPUT_CLS}
+          className={inputCls}
+          counterClassName={counterCls}
         />
       );
     default:
@@ -452,7 +493,8 @@ function Cell({
           placeholder={field.placeholder}
           maxLength={fieldMaxLength(field) ?? 0}
           singleLine
-          className={INPUT_CLS}
+          className={inputCls}
+          counterClassName={counterCls}
         />
       );
   }
@@ -581,10 +623,13 @@ function TableSection({
 
   return (
     <div>
-      {/* sm 이상: 표 — 최소 너비보다 좁으면 가로 스크롤 */}
-      <div className="hidden sm:block overflow-x-auto border border-gray-100 rounded-xl">
+      {/* sm 이상: 표 — 최소 너비보다 좁으면 가로 스크롤. 칸(td)이 곧 입력칸이고 선은 td 가 그린다 */}
+      <div className="hidden sm:block overflow-x-auto border border-gray-200 rounded-xl">
         {/* table-fixed + colgroup — 열 너비는 양식의 width 비율을 따르고 내용 길이로 흔들리지 않음 */}
-        <table className="w-full table-fixed text-sm" style={{ minWidth: section.minWidth ?? TABLE_MIN_WIDTH }}>
+        <table
+          className="w-full table-fixed border-collapse text-sm"
+          style={{ minWidth: section.minWidth ?? TABLE_MIN_WIDTH }}
+        >
           <colgroup>
             <col className={section.indexLabel ? "w-16" : "w-10"} />
             {section.fields.map((f) => (
@@ -595,14 +640,18 @@ function TableSection({
           <thead className="bg-gray-50 text-xs font-semibold text-gray-500">
             {hasGroups && (
               <tr>
-                <th rowSpan={headRowSpan} className="px-2 py-2 text-center align-middle break-keep">
+                <th rowSpan={headRowSpan} className={`px-2 py-2 text-center align-middle break-keep ${TABLE_CELL_LINE}`}>
                   {indexLabel}
                 </th>
                 {section.fields.map((f) => {
                   const g = groupOf(section, f.key);
                   if (!g) {
                     return (
-                      <th key={f.key} rowSpan={headRowSpan} className="px-2 py-2 text-left align-bottom break-keep">
+                      <th
+                        key={f.key}
+                        rowSpan={headRowSpan}
+                        className={`px-2.5 py-2 text-left align-bottom break-keep ${TABLE_CELL_LINE}`}
+                      >
                         <FieldLabel field={f} />
                         <FieldHint field={f} />
                       </th>
@@ -615,46 +664,57 @@ function TableSection({
                     <th
                       key={`g-${g.label}`}
                       colSpan={span}
-                      className="px-2 py-1.5 text-center text-[11px] text-gray-600 border-b border-gray-200 border-l border-l-gray-100 first:border-l-0"
+                      className={`px-2 py-1.5 text-center text-[11px] text-gray-600 ${TABLE_CELL_LINE}`}
                     >
                       {g.label}
                     </th>
                   );
                 })}
-                {showOps && <th rowSpan={headRowSpan} />}
+                {showOps && <th rowSpan={headRowSpan} className={TABLE_CELL_LINE} />}
               </tr>
             )}
             <tr>
-              {!hasGroups && <th className="px-2 py-2 text-center break-keep">{indexLabel}</th>}
+              {!hasGroups && <th className={`px-2 py-2 text-center break-keep ${TABLE_CELL_LINE}`}>{indexLabel}</th>}
               {section.fields
                 .filter((f) => !hasGroups || groupOf(section, f.key))
                 .map((f) => (
-                  <th key={f.key} className="px-2 py-2 text-left align-bottom break-keep">
+                  <th key={f.key} className={`px-2.5 py-2 text-left align-bottom break-keep ${TABLE_CELL_LINE}`}>
                     <FieldLabel field={f} />
                     <FieldHint field={f} />
                   </th>
                 ))}
-              {!hasGroups && showOps && <th />}
+              {!hasGroups && showOps && <th className={TABLE_CELL_LINE} />}
             </tr>
           </thead>
           <tbody>
             {visible.map(({ row, i, no }) => (
-              <tr key={i} className="border-t border-gray-50 align-top">
-                <td className="px-2 py-2.5 text-center text-xs text-gray-400 tabular-nums">{no}</td>
-                {section.fields.map((f) => (
-                  <td key={f.key} className="px-1.5 py-1.5">
-                    <Cell
-                      field={f}
-                      row={row}
-                      readOnly={readOnly}
-                      onChange={(k, v) => update(i, k, v)}
-                      compact
-                      sectionKey={section.key}
-                      rowIndex={i}
-                    />
-                  </td>
-                ))}
-                {showOps && <td className="px-1 py-1.5">{ops(i)}</td>}
+              <tr key={i} className="align-top [&:last-child>td]:border-b-0">
+                <td className={`px-2 py-2 text-center text-sm leading-5 text-gray-400 tabular-nums ${TABLE_CELL_LINE}`}>
+                  {no}
+                </td>
+                {section.fields.map((f) => {
+                  const editable = !readOnly && f.kind !== "computed" && f.kind !== "info";
+                  return (
+                    <td
+                      key={f.key}
+                      onMouseDown={editable ? focusCellInput : undefined}
+                      className={`p-0 ${TABLE_CELL_LINE} ${editable ? `${TABLE_CELL_FOCUS} cursor-text` : ""}`}
+                    >
+                      <Cell
+                        field={f}
+                        row={row}
+                        readOnly={readOnly}
+                        onChange={(k, v) => update(i, k, v)}
+                        compact
+                        table
+                        sectionKey={section.key}
+                        rowIndex={i}
+                      />
+                    </td>
+                  );
+                })}
+                {/* 순서·삭제 버튼도 첫 줄 높이에 (버튼 22px → 위 여백 7px) */}
+                {showOps && <td className={`px-1 pt-[7px] pb-1 ${TABLE_CELL_LINE}`}>{ops(i)}</td>}
               </tr>
             ))}
           </tbody>
@@ -816,6 +876,7 @@ export default function PerfSheetForm({
   onUpload,
   onUpdate,
   uploading = false,
+  partFooter,
 }: {
   form?: PerfForm;
   content: PerfContent;
@@ -833,6 +894,8 @@ export default function PerfSheetForm({
   info?: PerfInfo;
   /** 부분 제목 옆에 붙일 표시 (예: 04 의 "관리자 전용") */
   titleAside?: ReactNode;
+  /** 부분(01·02·03) 바로 아래에 붙일 영역 — 검토 의견 */
+  partFooter?: (partKey: string) => ReactNode;
 }) {
   const ro = readOnly || !onChange;
   const setSection = (key: string, value: PerfRow[] | PerfRow) => onChange?.({ ...content, [key]: value });
@@ -883,6 +946,7 @@ export default function PerfSheetForm({
                 {part.notice}
               </div>
             )}
+            {partFooter?.(part.key)}
           </div>
         ))}
       </div>

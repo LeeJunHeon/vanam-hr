@@ -19,6 +19,7 @@ export default function AutoTextarea({
   singleLine = false,
   placeholder,
   className = "",
+  counterClassName = "",
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -27,6 +28,8 @@ export default function AutoTextarea({
   singleLine?: boolean;
   placeholder?: string;
   className?: string;
+  /** 글자 수 안내 줄에 더할 클래스 (표 칸 안에서 안쪽 여백 맞추기) */
+  counterClassName?: string;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const lastWidth = useRef(0);
@@ -103,7 +106,7 @@ export default function AutoTextarea({
         className={`block resize-none overflow-hidden ${className}`}
       />
       {showCounter && (
-        <p className={`mt-1 text-[11px] ${atMax || pasteTruncated ? "text-rose-600" : "text-gray-400"}`}>
+        <p className={`mt-1 text-[11px] ${counterClassName} ${atMax || pasteTruncated ? "text-rose-600" : "text-gray-400"}`}>
           {pasteTruncated
             ? "붙여넣은 내용 중 최대 글자 수를 넘는 부분은 잘렸습니다"
             : `${len.toLocaleString("ko-KR")} / ${maxLength.toLocaleString("ko-KR")}${atMax ? " · 최대 글자 수입니다" : ""}`}

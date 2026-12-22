@@ -30,11 +30,13 @@ interface SidebarProps {
   onClose: () => void;
   userName?: string;
   userRole?: string;
+  /** 성과 상급자(담당 직원 1명 이상) — "성과 관리" 메뉴 표시 (/api/me) */
+  isPerfSupervisor?: boolean;
 }
 
 export default function Sidebar({
   currentPage, onNavigate, isOpen, onClose,
-  userName = "-", userRole = "-",
+  userName = "-", userRole = "-", isPerfSupervisor = false,
 }: SidebarProps) {
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
 
@@ -45,7 +47,7 @@ export default function Sidebar({
 
   // CEO와 ADMIN 둘 다 관리자 메뉴 접근 가능
   const isAdmin = userRole === "admin" || userRole === "ceo";
-  const visibleItems = visibleMenuItems(isAdmin);
+  const visibleItems = visibleMenuItems({ isAdmin, isPerfSupervisor });
 
   const renderNavItems = () => {
     let prevGroup: string | undefined = undefined;

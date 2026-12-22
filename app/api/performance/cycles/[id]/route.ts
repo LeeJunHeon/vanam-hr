@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth-helpers";
-import { isValidYmd } from "@/lib/performance/rules";
-import { parseEmployeeIds, ymdToDate } from "@/lib/performance/server";
+import { checkCycleDates } from "@/lib/performance/rules";
+import { dateToYmd, parseEmployeeIds, ymdToDate } from "@/lib/performance/server";
 import { notifyPerfOpen } from "@/lib/performance/open-notify";
 
 export const dynamic = "force-dynamic";
@@ -12,7 +12,10 @@ function parseId(raw: string): number | null {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// PUT /api/performance/cycles/[id] — 제출 기간·대상자 변경 { submitStart, submitEnd, targetEmployeeIds }
+// PUT /api/performance/cycles/[id] — 제출 기간·초안 마감·대상자 변경 { submitStart, draftEnd, submitEnd, targetEmployeeIds }
+// 초안 마감이 있는 회차에서 지울 수 없다. 없던 회차에 넣는 것은 최종 제출한 직원이 없을 때만 — 처음 넣으면
+// 재직 중인 대상자 전원에게 "제출 일정 안내"(perf_open) 1회. 초안 마감을 바꾸면 초안·의견 마감 안내를,
+// 최종 마감을 바꾸면 최종 마감 안내를 다시 보낼 수 있게 되돌린다.
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -30,14 +33,34 @@ export async function PUT(
 
     const body = await request.json().catch(() => ({}));
     const { submitStart, submitEnd } = body ?? {};
-    if (!isValidYmd(submitStart) || !isValidYmd(submitEnd)) {
-      return NextResponse.json({ error: "제출 기간 날짜가 올바르지 않습니다." }, { status: 400 });
-    }
-    if (submitStart > submitEnd) {
+    const draftEnd: unknown = body?.draftEnd === "" ? null : body?.draftEnd ?? null;
+    const hadDraft = cycle.draftEnd != null;
+    const dateError = checkCycleDates({ submitStart, draftEnd, submitEnd }, { draftRequired: hadDraft });
+    if (dateError) {
       return NextResponse.json(
-        { error: "제출 시작일은 마감일보다 늦을 수 없습니다." },
+        { error: hadDraft && draftEnd == null ? "초안 마감이 있는 회차에서 초안 마감을 지울 수 없습니다." : dateError },
         { status: 400 }
       );
+    }
+    const addingDraft = !hadDraft && typeof draftEnd === "string";
+    if (addingDraft) {
+      // 이미 최종 제출한 직원이 있으면 초안 단계를 넣을 수 없다 (그 직원의 이름을 알려 준다)
+      const finals = await prisma.perfSheet.findMany({
+        where: { year: cycle.year, quarter: cycle.quarter, submittedAt: { not: null } },
+        select: { employeeId: true },
+      });
+      if (finals.length > 0) {
+        const emps = await prisma.employee.findMany({
+          where: { id: { in: finals.map((f) => f.employeeId) } },
+          select: { name: true },
+        });
+        return NextResponse.json(
+          {
+            error: `이미 최종 제출한 직원이 있어 초안 마감을 넣을 수 없습니다: ${emps.map((e) => e.name).join(", ")}`,
+          },
+          { status: 409 }
+        );
+      }
     }
     const ids = parseEmployeeIds(body?.targetEmployeeIds);
     if (!ids || ids.length === 0) {
@@ -48,7 +71,7 @@ export async function PUT(
       return NextResponse.json({ error: "존재하지 않는 직원이 포함되어 있습니다." }, { status: 400 });
     }
 
-    // 제출 이력이 있는 직원은 대상에서 뺄 수 없다
+    // 초안·최종 제출 이력이 있는 직원은 대상에서 뺄 수 없다
     const next = new Set(ids);
     const removed = cycle.targetEmployeeIds.filter((eid) => !next.has(eid));
     if (removed.length > 0) {
@@ -57,34 +80,41 @@ export async function PUT(
           year: cycle.year,
           quarter: cycle.quarter,
           employeeId: { in: removed },
-          submittedAt: { not: null },
+          OR: [{ submittedAt: { not: null } }, { draftSubmittedAt: { not: null } }],
         },
-        select: { employee: { select: { name: true } } },
+        select: { employeeId: true },
       });
       if (blocked.length > 0) {
+        const emps = await prisma.employee.findMany({
+          where: { id: { in: blocked.map((b) => b.employeeId) } },
+          select: { name: true },
+        });
         return NextResponse.json(
-          {
-            error: `제출 이력이 있는 직원은 대상에서 뺄 수 없습니다: ${blocked
-              .map((b) => b.employee.name)
-              .join(", ")}`,
-          },
+          { error: `제출 이력이 있는 직원은 대상에서 뺄 수 없습니다: ${emps.map((e) => e.name).join(", ")}` },
           { status: 409 }
         );
       }
     }
 
+    const draftChanged = (cycle.draftEnd ? dateToYmd(cycle.draftEnd) : null) !== draftEnd;
+    const finalChanged = dateToYmd(cycle.submitEnd) !== submitEnd;
     await prisma.perfCycle.update({
       where: { id },
       data: {
         submitStart: ymdToDate(submitStart),
         submitEnd: ymdToDate(submitEnd),
+        draftEnd: typeof draftEnd === "string" ? ymdToDate(draftEnd) : null,
         targetEmployeeIds: ids,
+        // 마감일을 바꾸면 그 마감의 안내를 다시 보낼 수 있게
+        ...(draftChanged ? { draftRemindedAt: null, feedbackRemindedAt: null } : {}),
+        ...(finalChanged ? { finalRemindedAt: null } : {}),
         updatedAt: new Date(),
       },
     });
-    // 새로 추가된 대상자에게만 회차 등록 알림 1회 — 날짜만 바뀌면 보내지 않는다
-    // (실패해도 수정은 성공 — 로그만)
-    await notifyPerfOpen(id, "update", cycle.targetEmployeeIds);
+    // 초안 마감을 처음 넣었으면 대상자 전원에게 제출 일정 안내 1회, 아니면 새로 추가된 대상자에게만 회차 등록 알림 1회
+    // — 그 밖에 날짜만 바뀌면 보내지 않는다 (실패해도 수정은 성공 — 로그만)
+    if (addingDraft) await notifyPerfOpen(id, "schedule");
+    else await notifyPerfOpen(id, "update", cycle.targetEmployeeIds);
     return NextResponse.json({ ok: true });
   } catch (error) {
     console.error("PUT /api/performance/cycles/[id] error:", error);
@@ -92,7 +122,7 @@ export async function PUT(
   }
 }
 
-// DELETE /api/performance/cycles/[id] — 그 분기에 제출 이력이 없을 때만. 성과표는 지우지 않는다.
+// DELETE /api/performance/cycles/[id] — 그 분기에 초안·최종 제출 이력이 없을 때만. 성과표는 지우지 않는다.
 export async function DELETE(
   _request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -109,7 +139,11 @@ export async function DELETE(
     if (!cycle) return NextResponse.json({ error: "회차를 찾을 수 없습니다." }, { status: 404 });
 
     const submittedCount = await prisma.perfSheet.count({
-      where: { year: cycle.year, quarter: cycle.quarter, submittedAt: { not: null } },
+      where: {
+        year: cycle.year,
+        quarter: cycle.quarter,
+        OR: [{ submittedAt: { not: null } }, { draftSubmittedAt: { not: null } }],
+      },
     });
     if (submittedCount > 0) {
       return NextResponse.json(

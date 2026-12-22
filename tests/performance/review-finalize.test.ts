@@ -1,4 +1,5 @@
-// npm run test:perf-review — 04 평가 확정은 성과표가 제출 완료일 때만 되는지 테스트.
+// npm run test:perf-review — 04 평가 확정은 성과표가 제출 완료일 때만 되는지,
+// 화면이 보던 제출본이 그 사이 다시 제출됐으면 409(stale)인지 테스트.
 // 세션(@/auth)·DB(@/lib/prisma)·알림(@/lib/notify)만 가짜로 바꾸고 route·lib 판정은 그대로 돈다.
 import { test, mock, beforeEach } from "node:test";
 import assert from "node:assert/strict";
@@ -34,6 +35,8 @@ function matches(where: Record<string, unknown>): boolean {
 }
 
 const tx = {
+  // 성과표 행 잠금(SELECT ... FOR UPDATE) — 가짜 DB 에서는 할 일이 없다
+  $queryRaw: async () => [],
   perfSheet: {
     findUnique: async () => ({ ...sheet }),
     updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
@@ -103,7 +106,16 @@ async function call(route: (r: NextRequest) => Promise<Response>, method: string
   const req = new Request("http://localhost/api/performance/sheets", {
     method,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ employeeId: 8, year: 2026, quarter: 3, content, baseUpdatedAt: null, ...extra }),
+    body: JSON.stringify({
+      employeeId: 8,
+      year: 2026,
+      quarter: 3,
+      content,
+      baseUpdatedAt: null,
+      // 화면이 보던 최종 제출 시각 (확정에만 쓴다)
+      baseSubmittedAt: sheet.submittedAt?.toISOString() ?? null,
+      ...extra,
+    }),
   }) as unknown as NextRequest;
   const res = await route(req);
   return { status: res.status, body: await res.json() };
@@ -164,4 +176,20 @@ test("확정된 뒤에는 수정 요청이 막힌다 (반대 순서)", async () 
   assert.equal((await finalize()).status, 200);
   assert.equal((await call(revisionRoute, "POST", { reason: "보완" })).status, 409);
   assert.equal(sheet.status, "submitted");
+});
+
+test("화면이 보던 뒤에 직원이 다시 제출했으면 확정은 409(stale), 아무것도 쓰지 않는다", async () => {
+  const seen = sheet.submittedAt!.toISOString();
+  sheet.submittedAt = new Date("2026-10-06T02:00:00Z"); // 마감 전 다시 제출
+  const r = await finalize({ baseSubmittedAt: seen });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, "stale");
+  assert.equal(sheet.reviewFinalizedAt, null);
+  assert.deepEqual(logs, []);
+  // 새 제출본을 보고 다시 확정하면 된다
+  assert.equal((await finalize()).status, 200);
+});
+
+test("확정 요청에 제출 시각이 없으면 400", async () => {
+  assert.equal((await finalize({ baseSubmittedAt: null })).status, 400);
 });

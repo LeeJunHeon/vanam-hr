@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth-helpers";
 import {
+  checkCycleDates,
   checkQuarter,
-  isValidYmd,
   parseYearQuarter,
   quarterKey,
   quarterLabel,
@@ -20,21 +20,63 @@ import {
   loadSubmitDefaultDays,
   parseEmployeeIds,
   perfTodayYmd,
+  requirePerfReviewer,
   sessionEmployeeId,
 } from "@/lib/performance/server";
 import { notifyPerfOpen } from "@/lib/performance/open-notify";
 
 export const dynamic = "force-dynamic";
 
-// GET /api/performance/cycles — 회차 목록 + 새 회차 기본값 + 대상자 후보(재직자)
+// GET /api/performance/cycles — 회차 목록(초안·최종 제출 수) + 새 회차 기본값 + 대상자 후보(재직자) + 보는 사람 정보.
+// 관리자가 아닌 상급자에게는 회차 목록만(제출 수는 담당 직원 기준) — 기본값·전체 직원 목록은 넣지 않는다.
 export async function GET() {
   try {
-    const r = await requireAdmin();
+    const r = await requirePerfReviewer();
     if (!r.ok) return r.response;
+    const { viewer } = r;
 
     const todayYmd = perfTodayYmd();
-    const [cycles, submitDays, start, employees] = await Promise.all([
-      prisma.perfCycle.findMany({ orderBy: [{ year: "desc" }, { quarter: "desc" }] }),
+    const cycles = await prisma.perfCycle.findMany({ orderBy: [{ year: "desc" }, { quarter: "desc" }] });
+
+    // 회차별 초안 제출 수(draft_submitted_at) / 최종 제출 수(status submitted) — 대상자 중
+    const sheets =
+      cycles.length === 0
+        ? []
+        : await prisma.perfSheet.findMany({
+            where: {
+              OR: cycles.map((c) => ({ year: c.year, quarter: c.quarter })),
+              AND: [{ OR: [{ status: "submitted" }, { draftSubmittedAt: { not: null } }] }],
+            },
+            select: { employeeId: true, year: true, quarter: true, status: true, draftSubmittedAt: true },
+          });
+
+    const list = cycles.map((c) => {
+      const targets = new Set(
+        c.targetEmployeeIds.filter((id) => viewer.isAdmin || viewer.supervisedIds.has(id))
+      );
+      const key = quarterKey(c.year, c.quarter);
+      const mine = sheets.filter((s) => quarterKey(s.year, s.quarter) === key && targets.has(s.employeeId));
+      return {
+        id: c.id,
+        year: c.year,
+        quarter: c.quarter,
+        label: quarterLabel(c.year, c.quarter),
+        ...cycleView(c, todayYmd),
+        targetCount: targets.size,
+        draftCount: mine.filter((s) => s.draftSubmittedAt != null).length,
+        submittedCount: mine.filter((s) => s.status === "submitted").length,
+      };
+    });
+    const viewerInfo = {
+      isAdmin: viewer.isAdmin,
+      isSupervisor: viewer.supervisedIds.size > 0,
+      todayYmd,
+    };
+    if (!viewer.isAdmin) {
+      return NextResponse.json({ cycles: list, defaults: null, employees: [], viewer: viewerInfo });
+    }
+
+    const [submitDays, start, employees] = await Promise.all([
       loadSubmitDefaultDays(),
       loadStartQuarter(),
       prisma.employee.findMany({
@@ -43,38 +85,11 @@ export async function GET() {
         select: { id: true, name: true, department: { select: { name: true } } },
       }),
     ]);
-
-    // 회차별 제출 수 = 대상자 중 status 가 submitted 인 수
-    const submitted =
-      cycles.length === 0
-        ? []
-        : await prisma.perfSheet.findMany({
-            where: {
-              status: "submitted",
-              OR: cycles.map((c) => ({ year: c.year, quarter: c.quarter })),
-            },
-            select: { employeeId: true, year: true, quarter: true },
-          });
-
     // 새 회차 기본 분기 = 오늘(KST)이 속한 분기
     const suggested = quarterOfYmd(todayYmd);
 
     return NextResponse.json({
-      cycles: cycles.map((c) => {
-        const targets = new Set(c.targetEmployeeIds);
-        const key = quarterKey(c.year, c.quarter);
-        return {
-          id: c.id,
-          year: c.year,
-          quarter: c.quarter,
-          label: quarterLabel(c.year, c.quarter),
-          ...cycleView(c, todayYmd),
-          targetCount: targets.size,
-          submittedCount: submitted.filter(
-            (s) => quarterKey(s.year, s.quarter) === key && targets.has(s.employeeId)
-          ).length,
-        };
-      }),
+      cycles: list,
       defaults: {
         todayYmd,
         submitDays,
@@ -88,6 +103,7 @@ export async function GET() {
         name: e.name,
         departmentName: e.department?.name ?? null,
       })),
+      viewer: viewerInfo,
     });
   } catch (error) {
     console.error("GET /api/performance/cycles error:", error);
@@ -95,7 +111,8 @@ export async function GET() {
   }
 }
 
-// POST /api/performance/cycles — 회차 만들기 { year, quarter, submitStart, submitEnd, targetEmployeeIds }
+// POST /api/performance/cycles — 회차 만들기 { year, quarter, submitStart, draftEnd, submitEnd, targetEmployeeIds }
+// 새 회차는 초안 마감 필수, "제출 시작 ≤ 초안 마감 < 최종 마감".
 export async function POST(request: NextRequest) {
   try {
     const r = await requireAdmin();
@@ -109,16 +126,9 @@ export async function POST(request: NextRequest) {
     }
     const quarterError = checkQuarter(yq, perfTodayYmd(), await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
-    const { submitStart, submitEnd } = body ?? {};
-    if (!isValidYmd(submitStart) || !isValidYmd(submitEnd)) {
-      return NextResponse.json({ error: "제출 기간 날짜가 올바르지 않습니다." }, { status: 400 });
-    }
-    if (submitStart > submitEnd) {
-      return NextResponse.json(
-        { error: "제출 시작일은 마감일보다 늦을 수 없습니다." },
-        { status: 400 }
-      );
-    }
+    const { submitStart, draftEnd, submitEnd } = body ?? {};
+    const dateError = checkCycleDates({ submitStart, draftEnd, submitEnd }, { draftRequired: true });
+    if (dateError) return NextResponse.json({ error: dateError }, { status: 400 });
     const ids = parseEmployeeIds(body?.targetEmployeeIds);
     if (!ids || ids.length === 0) {
       return NextResponse.json({ error: "대상자를 1명 이상 선택해 주세요." }, { status: 400 });
@@ -134,7 +144,7 @@ export async function POST(request: NextRequest) {
 
     const created = await createPerfCycle(prisma, {
       yq,
-      dates: { submitStart, submitEnd },
+      dates: { submitStart, draftEnd, submitEnd },
       targetEmployeeIds: ids,
       createdById: sessionEmployeeId(session),
     });

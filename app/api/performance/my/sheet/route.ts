@@ -8,10 +8,12 @@ import {
   compareQuarter,
   effectiveSheetStatus,
   getSheetAccess,
+  isLateDraft,
   parseYearQuarter,
   prevQuarter,
   quarterLabel,
 } from "@/lib/performance/rules";
+import { loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
 import {
   UNREFERENCED_FILE_GRACE_MS,
   buildPerfInfo,
@@ -19,9 +21,11 @@ import {
   cycleDates,
   cycleView,
   keepExistingFiles,
+  loadEmployeeNames,
   loadEmployeeProfile,
   loadSheetFileMetas,
   loadStartQuarter,
+  loadSupervisorsOf,
   perfTodayYmd,
   pickProfile,
   referencedFileMetas,
@@ -32,7 +36,7 @@ export const dynamic = "force-dynamic";
 
 const BAD_QUARTER = "연도와 분기가 올바르지 않습니다.";
 
-// GET /api/performance/my/sheet?year=&quarter= — 내 성과표 (작성 중 내용)
+// GET /api/performance/my/sheet?year=&quarter= — 내 성과표 (작성 중 내용 + 제출한 초안·최종본 + 받은 검토 의견 + 진행 기록)
 export async function GET(request: NextRequest) {
   try {
     const sessionR = await requireSession();
@@ -49,9 +53,10 @@ export async function GET(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, start);
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
 
-    // perf_sheets 는 직원에게 보여 줄 컬럼만 select 한다 (관리자 전용 컬럼이 섞이지 않게)
+    // perf_sheets 는 직원에게 보여 줄 컬럼만 select 한다 (04 기록은 select 하지 않는다).
+    // review_finalized_at 은 수정 가능 판정에만 쓰고 응답에는 넣지 않는다.
     const prev = prevQuarter(yq);
-    const [sheet, prevSheet, cycle, currentProfile] = await Promise.all([
+    const [sheet, prevSheet, cycle, currentProfile, supervisors] = await Promise.all([
       prisma.perfSheet.findUnique({
         where: { employeeId_year_quarter: { employeeId, ...yq } },
         select: {
@@ -59,11 +64,17 @@ export async function GET(request: NextRequest) {
           formVersion: true,
           status: true,
           content: true,
+          draftContent: true,
+          draftSubmittedAt: true,
+          draftUpdatedAt: true,
+          submittedContent: true,
           submittedAt: true,
           revisionReason: true,
           revisionRequestedAt: true,
+          revisionRequestedById: true,
           updatedAt: true,
           profileSnapshot: true,
+          reviewFinalizedAt: true,
         },
       }),
       // 직전 분기가 성과 관리 시작 전이면 불러올 것이 없다
@@ -71,38 +82,73 @@ export async function GET(request: NextRequest) {
         ? Promise.resolve(null)
         : prisma.perfSheet.findUnique({
             where: { employeeId_year_quarter: { employeeId, ...prev } },
-            select: { content: true },
+            select: { content: true, submittedContent: true },
           }),
       prisma.perfCycle.findUnique({ where: { year_quarter: yq } }),
       loadEmployeeProfile(employeeId),
+      loadSupervisorsOf(employeeId),
     ]);
+    const [feedbacks, logs, names, fileMetas] = sheet
+      ? await Promise.all([
+          loadSentFeedbacks(sheet.id),
+          loadPerfLogs(sheet.id, "employee"),
+          loadEmployeeNames(sheet.revisionRequestedById != null ? [sheet.revisionRequestedById] : []),
+          loadSheetFileMetas(sheet.id),
+        ])
+      : [[], [], new Map<number, string>(), []];
     // 증빙 파일 id 는 이 성과표에 실제로 있는 파일로 거르고, 참조된 파일의 메타만 내보낸다
-    const fileMetas = sheet ? await loadSheetFileMetas(sheet.id) : [];
     const content = keepExistingFiles(sanitizeContent(sheet?.content), fileMetas);
+    const draftContent = sheet?.draftSubmittedAt ? keepExistingFiles(sanitizeContent(sheet.draftContent), fileMetas) : null;
+    const submittedContent = sheet?.submittedAt ? keepExistingFiles(sanitizeContent(sheet.submittedContent), fileMetas) : null;
     const isTarget = cycle ? cycle.targetEmployeeIds.includes(employeeId) : false;
     const profile = pickProfile(sheet?.status, sheet?.profileSnapshot, currentProfile);
+    const cv = cycle ? cycleView(cycle, todayYmd) : null;
+    const firstFinal = logs.find((l) => l.action === "submit" || l.action === "resubmit");
 
     return NextResponse.json({
       label: quarterLabel(yq.year, yq.quarter),
       formVersion: sheet?.formVersion ?? PERF_FORM_VERSION,
-      status: effectiveSheetStatus(sheet?.status, hasAnyContent(content)),
+      status: effectiveSheetStatus(sheet?.status, hasAnyContent(content), {
+        hasDraft: !!sheet?.draftSubmittedAt,
+        sentFeedbackCount: feedbacks.length,
+      }),
       content,
-      files: referencedFileMetas(content, fileMetas),
+      draftContent,
+      draftSubmittedAt: sheet?.draftSubmittedAt?.toISOString() ?? null,
+      draftUpdatedAt: sheet?.draftUpdatedAt?.toISOString() ?? null,
+      draftLate: isLateDraft(sheet?.draftSubmittedAt?.toISOString(), cv?.draftEnd),
+      submittedContent,
+      files: referencedFileMetas(
+        [content, draftContent, submittedContent].filter((c): c is NonNullable<typeof c> => !!c),
+        fileMetas
+      ),
       submittedAt: sheet?.submittedAt?.toISOString() ?? null,
+      firstSubmittedAt: firstFinal?.createdAt ?? sheet?.submittedAt?.toISOString() ?? null,
       revisionReason: sheet?.revisionReason ?? null,
       revisionRequestedAt: sheet?.revisionRequestedAt?.toISOString() ?? null,
+      revisionRequestedByName:
+        sheet?.revisionRequestedById != null ? names.get(sheet.revisionRequestedById) ?? null : null,
       updatedAt: sheet?.updatedAt.toISOString() ?? null,
-      cycle: cycle ? cycleView(cycle, todayYmd) : null,
+      cycle: cv,
       isTarget,
       info: buildPerfInfo(profile, yq),
-      // 직전 분기 성과표의 기본 정보·다음 분기 목표 제안 (없으면 null)
-      previous: prevSheet ? extractPrevious(prevSheet.content, quarterLabel(prev.year, prev.quarter)) : null,
+      // 지금 상급자와 보낸 검토 의견(임시 저장은 오지 않는다), 진행 기록(04 확정 기록은 빠진다)
+      supervisors,
+      feedbacks,
+      logs,
+      // 직전 분기 성과표의 기본 정보·다음 분기 목표 제안 (제출본이 있으면 제출본에서, 없으면 null)
+      previous: prevSheet
+        ? extractPrevious(prevSheet.submittedContent ?? prevSheet.content, quarterLabel(prev.year, prev.quarter))
+        : null,
       access: getSheetAccess({
         ...yq,
         todayYmd,
         sheetStatus: sheet?.status ?? null,
         cycle: cycle ? cycleDates(cycle) : null,
         isTarget,
+        hasDraft: !!sheet?.draftSubmittedAt,
+        sentFeedbackCount: feedbacks.length,
+        reviewFinalized: sheet?.reviewFinalizedAt != null,
       }),
     });
   } catch (error) {
@@ -111,7 +157,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content }
+// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content } (작성 중 내용만 — 제출한 초안·최종본은 그대로)
 export async function PUT(request: NextRequest) {
   try {
     const sessionR = await requireSession();
@@ -132,7 +178,7 @@ export async function PUT(request: NextRequest) {
       const [sheet, cycle] = await Promise.all([
         tx.perfSheet.findUnique({
           where: { employeeId_year_quarter: { employeeId, ...yq } },
-          select: { id: true, status: true },
+          select: { id: true, status: true, draftSubmittedAt: true, reviewFinalizedAt: true },
         }),
         tx.perfCycle.findUnique({ where: { year_quarter: yq } }),
       ]);
@@ -142,6 +188,8 @@ export async function PUT(request: NextRequest) {
         sheetStatus: sheet?.status ?? null,
         cycle: cycle ? cycleDates(cycle) : null,
         isTarget: cycle ? cycle.targetEmployeeIds.includes(employeeId) : false,
+        hasDraft: !!sheet?.draftSubmittedAt,
+        reviewFinalized: sheet?.reviewFinalizedAt != null,
       });
       if (!access.canEdit) return { ok: false as const, reason: access.reason };
 
@@ -152,20 +200,24 @@ export async function PUT(request: NextRequest) {
       if (!sheet) {
         const created = await tx.perfSheet.create({
           data: { employeeId, ...yq, formVersion: PERF_FORM_VERSION, content, status: "draft" },
-          select: { id: true, status: true, updatedAt: true },
+          select: { id: true, status: true, draftSubmittedAt: true, updatedAt: true },
         });
         return { ok: true as const, sheet: created, content };
       }
-      // 저장 사이에 제출된 경우를 막는다 (제출본 이후 content 덮어쓰기 금지)
+      // 최종 제출 뒤 고치는 중이면 그 사이 04 평가가 확정된 경우를 막는다(확정되면 잠김).
+      // 최종 제출 전이면 그 사이 최종 제출된 경우를 막는다(제출하는 쪽이 content 를 같이 쓴다).
       const now = new Date();
       const updated = await tx.perfSheet.updateMany({
-        where: { id: sheet.id, status: { not: "submitted" } },
+        where:
+          sheet.status === "submitted"
+            ? { id: sheet.id, status: "submitted", reviewFinalizedAt: null }
+            : { id: sheet.id, status: { not: "submitted" } },
         data: { content, formVersion: PERF_FORM_VERSION, updatedAt: now },
       });
       if (updated.count === 0) {
         return { ok: false as const, reason: "제출한 성과는 수정할 수 없습니다." };
       }
-      return { ok: true as const, sheet: { id: sheet.id, status: sheet.status, updatedAt: now }, content };
+      return { ok: true as const, sheet: { id: sheet.id, status: sheet.status, draftSubmittedAt: sheet.draftSubmittedAt, updatedAt: now }, content };
     });
     // 첫 저장 두 건이 동시에 들어와 같은 행을 만들려 하면(유니크 충돌) 한 번 더 시도 — 두 번째는 update 경로
     let result: Awaited<ReturnType<typeof save>>;
@@ -187,8 +239,11 @@ export async function PUT(request: NextRequest) {
       console.error("[performance] 증빙 파일 정리 실패:", e);
     }
 
+    // 초안을 낸 뒤의 배지(초안 제출·의견 도착)는 화면이 GET 응답으로 알고 있으므로 여기서는 작성 중 여부만
     return NextResponse.json({
-      status: effectiveSheetStatus(result.sheet.status, hasAnyContent(result.content)),
+      status: effectiveSheetStatus(result.sheet.status, hasAnyContent(result.content), {
+        hasDraft: !!result.sheet.draftSubmittedAt,
+      }),
       updatedAt: result.sheet.updatedAt.toISOString(),
     });
   } catch (error) {

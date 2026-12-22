@@ -24,6 +24,8 @@ export interface MeInfo {
   isAdmin: boolean;
   isCeo: boolean;
   isMapped: boolean;
+  /** 성과 상급자(담당 직원 1명 이상) — "성과 관리" 메뉴 */
+  isPerfSupervisor: boolean;
 }
 
 // SSO + 권한 시대 훅 — /api/me 1회 호출로 본인 정보 + admin 여부 획득.

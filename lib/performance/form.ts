@@ -35,7 +35,8 @@ export type PerfContent = Record<string, PerfRow[] | PerfRow>;
 
 /** info 칸에 자동으로 보여 줄 값 — 서버가 만들어 렌더러에 info prop 으로 넘긴다 */
 /** 부서·직급은 인사 관리 값이 실제와 달라 basic 섹션에서 직원이 직접 입력한다 (info 아님) */
-export type PerfInfoSource = "employeeName" | "period" | "quarter";
+/** supervisor = 상급자 지정(perf_supervisors)의 이름을 쉼표로 이은 값, 없으면 "미지정" — 최종 제출 때 profile_snapshot 에 남긴다 */
+export type PerfInfoSource = "employeeName" | "period" | "quarter" | "supervisor";
 export type PerfInfo = Partial<Record<PerfInfoSource, string>>;
 
 interface FieldBase {
@@ -178,7 +179,7 @@ export const PERF_FORM: PerfForm = [
           { key: "jobRole", label: "직무", kind: "text", maxLength: 100, placeholder: "예: ALD 공정 개발" },
           { key: "period", label: "평가기간", kind: "info", source: "period" },
           { key: "quarter", label: "평가분기", kind: "info", source: "quarter" },
-          { key: "supervisor", label: "상급자", kind: "text", maxLength: 50, placeholder: "예: 홍길동 팀장" },
+          { key: "supervisor", label: "상급자", kind: "info", source: "supervisor" },
           { key: "position", label: "직급", kind: "text", required: true, maxLength: 50, placeholder: "예: 선임연구원" },
           { key: "agreedDate", label: "목표합의일", kind: "date" },
         ],
@@ -200,11 +201,11 @@ export const PERF_FORM: PerfForm = [
           { label: "분기 말 · 결과", fields: ["result", "status", "evidence"] },
         ],
         fields: [
-          { key: "goal", label: "이번 분기 목표", hint: "본인 책임 포함", kind: "textarea", required: true, width: 17 },
-          { key: "criteria", label: "성공 기준 / 목표치", hint: "정량적으로", kind: "textarea", required: true, width: 17 },
+          { key: "goal", label: "이번 분기 목표", hint: "본인 책임 포함", kind: "textarea", required: true, width: 16 },
+          { key: "criteria", label: "성공 기준 / 목표치", hint: "정량적으로", kind: "textarea", required: true, width: 15 },
           { key: "weight", label: "중요도 (%)", hint: "개인 입력", kind: "number", required: true, min: 0, max: 100, suffix: "%", width: 8 },
           { key: "deadline", label: "완료기한", kind: "date", width: 13 },
-          { key: "result", label: "실제 결과", hint: "분기 종료 시", kind: "textarea", required: true, width: 17 },
+          { key: "result", label: "실제 결과", hint: "분기 종료 시", kind: "textarea", required: true, width: 23 },
           {
             key: "status",
             label: "달성 상태",
@@ -221,7 +222,7 @@ export const PERF_FORM: PerfForm = [
             hint: "링크 또는 파일",
             kind: "evidence",
             placeholder: "https://… 또는 문서 이름",
-            width: 17,
+            width: 14,
           },
         ],
         sum: {
@@ -601,6 +602,13 @@ export function withDisplayRows(content: PerfContent, form: PerfForm = PERF_FORM
   return out;
 }
 
+/**
+ * 두 내용이 같은지 — jsonb 는 키 순서가 바뀌므로 sanitizeContent 로 정리한 뒤(칸 순서가 양식 순서로 고정) 비교한다.
+ */
+export function sameContent(a: unknown, b: unknown, form: PerfForm = PERF_FORM): boolean {
+  return JSON.stringify(sanitizeContent(a, form)) === JSON.stringify(sanitizeContent(b, form));
+}
+
 /** 무엇이든 입력한 내용이 있는지 */
 export function hasAnyContent(content: unknown, form: PerfForm = PERF_FORM): boolean {
   const c = sanitizeContent(content, form);
@@ -718,12 +726,40 @@ export function validateForSubmit(content: unknown, form: PerfForm = PERF_FORM):
   return errors;
 }
 
+// ── 검토 의견 (perf_feedbacks.content) ──
+// 상급자가 01·02·03 부분마다 한 칸씩 쓴다. 키는 PERF_FORM 부분 key 와 같다. 모르는 키는 버린다.
+
+export const FEEDBACK_MAX = 2000;
+export const PERF_FEEDBACK_PARTS = ["goalsAndResults", "achievements", "selfReview"] as const;
+export type PerfFeedbackPart = (typeof PERF_FEEDBACK_PARTS)[number];
+export type PerfFeedbackContent = Record<PerfFeedbackPart, string>;
+
+/** 검토 의견 정리 — 세 칸 모두 문자열(trim, 2000자), 모르는 키는 버린다 */
+export function sanitizeFeedback(raw: unknown): PerfFeedbackContent {
+  const src = isPlainObject(raw) ? raw : {};
+  const out = {} as PerfFeedbackContent;
+  for (const k of PERF_FEEDBACK_PARTS) {
+    const v = src[k];
+    out[k] = typeof v === "string" ? v.trim().slice(0, FEEDBACK_MAX) : "";
+  }
+  return out;
+}
+
+/** 세 칸이 모두 비었는지 */
+export function isFeedbackEmpty(c: PerfFeedbackContent): boolean {
+  return PERF_FEEDBACK_PARTS.every((k) => c[k] === "");
+}
+
+export function sameFeedback(a: unknown, b: unknown): boolean {
+  return JSON.stringify(sanitizeFeedback(a)) === JSON.stringify(sanitizeFeedback(b));
+}
+
 // ── 지난 분기 불러오기 (기본 정보 + 다음 분기 목표 제안) ──
-// ⚠ 아래는 PERF_FORM 의 칸 key(nextGoals → goals, basic 의 부서·직무·상급자·직급)에 맞춰져 있다.
-//    양식이 바뀌면 이 부분도 같이 바꾼다.
+// ⚠ 아래는 PERF_FORM 의 칸 key(nextGoals → goals, basic 의 부서·직무·직급)에 맞춰져 있다.
+//    양식이 바뀌면 이 부분도 같이 바꾼다. 상급자는 지정(perf_supervisors)에서 자동 표시되므로 불러오지 않는다.
 
 /** 지난 분기에서 불러올 기본 정보 칸 (basic 섹션 key) */
-export const PREVIOUS_BASIC_KEYS = ["department", "jobRole", "supervisor", "position"] as const;
+export const PREVIOUS_BASIC_KEYS = ["department", "jobRole", "position"] as const;
 export type PreviousBasicKey = (typeof PREVIOUS_BASIC_KEYS)[number];
 
 export interface PerfProposal {
@@ -743,7 +779,7 @@ function str(v: PerfCellValue | undefined): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
-/** 지난 분기 성과표 내용 → 기본 정보(부서·직무·상급자·직급) + 목표가 있는 다음 분기 제안. 넷 다 비었고 제안도 없으면 null */
+/** 지난 분기 성과표 내용 → 기본 정보(부서·직무·직급) + 목표가 있는 다음 분기 제안. 셋 다 비었고 제안도 없으면 null */
 export function extractPrevious(raw: unknown, label: string): PerfPrevious | null {
   const c = sanitizeContent(raw);
   const proposals = ((c.nextGoals as PerfRow[]) ?? [])
@@ -781,7 +817,7 @@ export function pendingProposals(content: PerfContent, previous: PerfPrevious | 
 
 /**
  * 지난 분기 값을 이번 분기로 불러온다.
- * - 기본 정보: 지금 비어 있는 부서·직무·상급자·직급만 지난 값으로 채운다 (입력한 값은 덮어쓰지 않음).
+ * - 기본 정보: 지금 비어 있는 부서·직무·직급만 지난 값으로 채운다 (입력한 값은 덮어쓰지 않음).
  * - 목표: 제안을 goals 표로 옮긴다 (goal→goal, criteria→criteria, targetDate→deadline, 나머지 기본값).
  *   같은 목표 문구가 이미 있으면 건너뛰고, 빈 행부터 채운 뒤 모자라면 뒤에 추가 — maxRows 를 넘기지 않는다.
  * 채운 기본 정보 칸 수(basicFilled)와 옮긴 목표 수(imported)를 돌려준다.

@@ -1,32 +1,41 @@
 "use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { Loader2, TrendingUp, X, Plus, Settings, ChevronLeft, ChevronRight, Lock } from "lucide-react";
+import { Loader2, TrendingUp, X, Plus, Settings, ChevronLeft, ChevronRight, Lock, Users } from "lucide-react";
 import Toggle from "@/components/Toggle";
-import PerfSheetForm, { PerfExampleBadge, PerfStatusBadge } from "@/components/performance/PerfSheetForm";
-import PerfReviewPanel, { type PerfReviewData } from "@/components/performance/PerfReviewPanel";
-import { filesById, type PerfFileMeta } from "@/lib/performance/files";
-import type { PerfContent, PerfInfo } from "@/lib/performance/form";
+import { PerfExampleBadge, PerfStatusBadge } from "@/components/performance/PerfSheetForm";
+import PerfReviewPanel from "@/components/performance/PerfReviewPanel";
+import PerfReviewerViewer, { FEEDBACK_LEAVE_CONFIRM } from "@/components/performance/PerfReviewerViewer";
+import PerfSupervisorModal from "@/components/performance/PerfSupervisorModal";
 import {
+  HOLIDAY_NOTE_LABELS,
+  autoCycleDates,
   checkPerfAutoRule,
-  formatAutoPeriod,
+  formatAutoDates,
   previewAutoCycles,
+  type HolidayNote,
+  type PerfAutoHolidayMode,
   type PerfAutoRule,
   type PerfAutoSettings,
   type PerfAutoSettingsView,
   type PreviewCycle,
 } from "@/lib/performance/auto-cycle-plan";
+import type { ReviewerSheetView } from "@/lib/performance/sheet-flow";
 import {
+  MY_FEEDBACK_META,
   WEEKDAYS,
   addDaysYmd,
+  checkCycleDates,
   checkQuarter,
-  cycleProgressLabel,
+  cycleCountsLabel,
+  formatByLine,
   formatKstShort,
   formatMonthDay,
   quarterKey,
   quarterLabel,
   REVIEW_STATUS_META,
   type CycleState,
+  type MyFeedbackState,
   type ReviewStatus,
   type SheetStatus,
 } from "@/lib/performance/rules";
@@ -40,9 +49,12 @@ interface CycleItem {
   label: string;
   submitStart: string;
   submitEnd: string;
+  draftEnd: string | null;
   state: CycleState;
   dDay: number;
+  draftDDay: number | null;
   targetCount: number;
+  draftCount: number;
   submittedCount: number;
 }
 
@@ -57,6 +69,12 @@ interface CycleDefaults {
   startQuarter: number;
 }
 
+interface ViewerInfo {
+  isAdmin: boolean;
+  isSupervisor: boolean;
+  todayYmd: string;
+}
+
 interface EmployeeOption {
   id: number;
   name: string;
@@ -68,29 +86,21 @@ interface StatusRow {
   name: string;
   departmentName: string | null;
   status: SheetStatus;
+  draftSubmittedAt: string | null;
+  draftLate: boolean;
   submittedAt: string | null;
+  /** 볼 수 있는 내용(제출한 초안·최종본)이 있는지 */
   hasSubmitted: boolean;
-  /** 04 면담 기록 상태 (내용은 오지 않는다) */
-  reviewStatus: ReviewStatus;
+  feedbackSent: number;
+  supervisorCount: number;
+  /** 내 담당 직원인지 */
+  isMine: boolean;
+  myFeedback: MyFeedbackState | null;
+  /** 04 면담 기록 상태 (관리자에게만 온다, 내용은 오지 않는다) */
+  reviewStatus?: ReviewStatus;
 }
 
-interface SheetView {
-  employeeName: string;
-  label: string;
-  status: string;
-  submittedAt: string;
-  revisionReason: string | null;
-  revisionRequestedAt: string | null;
-  content: PerfContent;
-  info: PerfInfo;
-  /** 제출본이 참조하는 증빙 파일 메타 */
-  files: PerfFileMeta[];
-  /** 04 면담 및 평가 기록 (관리자 전용) */
-  review: PerfReviewData;
-  /** 로그인한 관리자 이름 — 평가자 칸 미리 채우기 */
-  viewerName: string;
-  history: { year: number; quarter: number; label: string }[];
-}
+type Scope = "mine" | "all";
 
 const INPUT_CLS =
   "w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-200 disabled:bg-gray-50 disabled:text-gray-500";
@@ -109,6 +119,9 @@ async function putAutoSettings(
         deadlineWeekday: s.deadlineWeekday,
         openDaysBefore: s.openDaysBefore,
         holidayMode: s.holidayMode,
+        draftWeek: s.draftWeek,
+        draftWeekday: s.draftWeekday,
+        draftHolidayMode: s.draftHolidayMode,
         excludeEmployeeIds: s.excludeEmployeeIds,
       }),
     });
@@ -132,18 +145,32 @@ function autoPreview(view: PerfAutoSettingsView, rule: PerfAutoRule, cycles: Cyc
   });
 }
 
-/** 헤더 아래 한 줄의 상태 문구 */
-function autoStatusText(view: PerfAutoSettingsView, cycles: CycleItem[]): string {
-  if (!view.enabled) return "꺼짐 — 회차를 직접 만들어야 합니다";
+/** 자동 회차 줄의 상태 문구 — 저장된 설정이 검사에 걸리면 그 문구(스윕도 회차를 만들지 않는다) */
+function autoStatusText(view: PerfAutoSettingsView, cycles: CycleItem[]): { text: string; error: boolean } {
+  const ruleError = checkPerfAutoRule(view);
+  if (ruleError) return { text: `설정 오류 — ${ruleError}`, error: true };
+  if (!view.enabled) return { text: "꺼짐 — 회차를 직접 만들어야 합니다", error: false };
   const next = autoPreview(view, view, cycles).find((p) => p.status === "due" || p.status === "planned");
-  if (!next) return "켜짐";
-  const created = next.status === "due" ? "곧 생성(1시간 이내)" : `${formatMonthDay(next.submitStart, true)} 생성`;
-  return `다음: ${quarterLabel(next.year, next.quarter)} · ${created} · ${formatMonthDay(next.submitEnd, true)} 마감`;
+  if (!next) return { text: "켜짐", error: false };
+  const d = formatAutoDates(next);
+  const created = next.status === "due" ? "곧 생성(1시간 이내)" : `${d.start} 생성`;
+  return { text: `다음: ${quarterLabel(next.year, next.quarter)} · ${created} · 초안 ${d.draft} · 최종 ${d.final}`, error: false };
+}
+
+/** 목록 한 줄 아래 작은 글씨 — 초안 제출 시각(지연)·의견 보낸 수/상급자 수·최종 제출 시각·상급자 미지정 */
+function rowDetails(r: StatusRow): string[] {
+  const out: string[] = [];
+  if (r.draftSubmittedAt) out.push(`초안 ${formatKstShort(r.draftSubmittedAt)}${r.draftLate ? " 지연" : ""}`);
+  if (r.supervisorCount > 0) out.push(`의견 ${r.feedbackSent}/${r.supervisorCount}`);
+  else out.push("상급자 미지정");
+  if (r.submittedAt) out.push(`최종 ${formatKstShort(r.submittedAt)}`);
+  return out;
 }
 
 export default function PerformanceAdminPage() {
   const [cycles, setCycles] = useState<CycleItem[]>([]);
   const [defaults, setDefaults] = useState<CycleDefaults | null>(null);
+  const [viewerInfo, setViewerInfo] = useState<ViewerInfo | null>(null);
   const [employees, setEmployees] = useState<EmployeeOption[]>([]);
   const [cycleId, setCycleId] = useState<number | null>(null);
   const cycleIdRef = useRef<number | null>(null);
@@ -151,11 +178,13 @@ export default function PerformanceAdminPage() {
   const [loading, setLoading] = useState(true);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  // 본인이 상급자인 관리자 — [내 담당 | 전체] (기본 내 담당)
+  const [scope, setScope] = useState<Scope>("mine");
 
   // 열람: 선택한 직원 + 보고 있는 분기(기본 = 회차 분기, "다른 분기"로 바꿀 수 있음)
   const [viewEmpId, setViewEmpId] = useState<number | null>(null);
   const [viewQuarter, setViewQuarter] = useState<{ year: number; quarter: number } | null>(null);
-  const [sheet, setSheet] = useState<SheetView | null>(null);
+  const [sheet, setSheet] = useState<ReviewerSheetView | null>(null);
   const [sheetLoading, setSheetLoading] = useState(false);
   const [sheetError, setSheetError] = useState("");
   const sheetReq = useRef(0);
@@ -163,13 +192,16 @@ export default function PerformanceAdminPage() {
   const [sheetVersion, setSheetVersion] = useState(0);
   // 04 패널에 저장하지 않은 변경이 있는지 (이동·창 닫기 확인)
   const reviewDirtyRef = useRef(false);
+  // 보내거나 저장하지 않은 검토 의견이 있는지 (같은 확인 방식)
+  const feedbackDirtyRef = useRef(false);
 
   const [cycleModal, setCycleModal] = useState<"create" | "edit" | null>(null);
-  // 자동 회차 생성 설정 (못 불러오면 null)
+  // 자동 회차 생성 설정 (못 불러오면 null, 관리자만)
   const [auto, setAuto] = useState<PerfAutoSettingsView | null>(null);
   const [autoLoading, setAutoLoading] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
   const [autoModal, setAutoModal] = useState(false);
+  const [supervisorModal, setSupervisorModal] = useState(false);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [toast, setToast] = useState("");
 
@@ -178,6 +210,8 @@ export default function PerformanceAdminPage() {
     setTimeout(() => setToast(""), 2000);
   };
 
+  const isAdmin = !!viewerInfo?.isAdmin;
+  const isSupervisor = !!viewerInfo?.isSupervisor;
   const cycle = cycles.find((c) => c.id === cycleId) ?? null;
 
   const loadRows = useCallback(async (id: number) => {
@@ -208,6 +242,17 @@ export default function PerformanceAdminPage() {
     [loadRows]
   );
 
+  const loadAuto = useCallback(async () => {
+    try {
+      const res = await fetch("/api/performance/auto-settings", { cache: "no-store" });
+      if (res.ok) setAuto(await res.json());
+    } catch (e) {
+      console.error("perf auto-settings fetch error:", e);
+    } finally {
+      setAutoLoading(false);
+    }
+  }, []);
+
   const loadCycles = useCallback(async (keepId?: number | null) => {
     try {
       const res = await fetch("/api/performance/cycles", { cache: "no-store" });
@@ -220,26 +265,17 @@ export default function PerformanceAdminPage() {
       setCycles(list);
       setDefaults(data.defaults ?? null);
       setEmployees(data.employees ?? []);
+      setViewerInfo(data.viewer ?? null);
       const want = keepId !== undefined ? keepId : cycleIdRef.current;
       const nextId = want != null && list.some((c) => c.id === want) ? want : list[0]?.id ?? null;
       if (nextId !== cycleIdRef.current) selectCycle(nextId);
+      return data.viewer as ViewerInfo | undefined;
     } catch {
       setLoadError("네트워크 오류로 회차 목록을 불러오지 못했습니다.");
     } finally {
       setLoading(false);
     }
   }, [selectCycle]);
-
-  const loadAuto = useCallback(async () => {
-    try {
-      const res = await fetch("/api/performance/auto-settings", { cache: "no-store" });
-      if (res.ok) setAuto(await res.json());
-    } catch (e) {
-      console.error("perf auto-settings fetch error:", e);
-    } finally {
-      setAutoLoading(false);
-    }
-  }, []);
 
   const toggleAuto = async () => {
     if (!auto || autoSaving) return;
@@ -277,15 +313,18 @@ export default function PerformanceAdminPage() {
     }
   }, []);
 
+  // 처음 — 회차 목록(보는 사람 정보 포함) 뒤, 관리자면 자동 회차 설정
   useEffect(() => {
-    loadCycles();
-    loadAuto();
+    loadCycles().then((v) => {
+      if (v?.isAdmin) loadAuto();
+      else setAutoLoading(false);
+    });
   }, [loadCycles, loadAuto]);
 
-  // 저장하지 않은 04 변경이 있을 때만 창 닫기·새로고침 경고
+  // 저장하지 않은 04·검토 의견 변경이 있을 때만 창 닫기·새로고침 경고
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!reviewDirtyRef.current) return;
+      if (!reviewDirtyRef.current && !feedbackDirtyRef.current) return;
       e.preventDefault();
       e.returnValue = "";
     };
@@ -293,14 +332,24 @@ export default function PerformanceAdminPage() {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
 
-  /** 저장하지 않은 04 변경이 있으면 이동 전에 확인 — 이동해도 되면 true */
+  /** 저장하지 않은 04·검토 의견 변경이 있으면 이동 전에 확인 — 이동해도 되면 true */
   const confirmLeave = () => {
     if (reviewDirtyRef.current && !window.confirm(REVIEW_LEAVE_CONFIRM)) return false;
+    if (feedbackDirtyRef.current && !window.confirm(FEEDBACK_LEAVE_CONFIRM)) return false;
     reviewDirtyRef.current = false;
+    feedbackDirtyRef.current = false;
     return true;
   };
 
-  const submittedRows = useMemo(() => rows.filter((r) => r.hasSubmitted), [rows]);
+  // 관리자가 아닌 상급자는 서버가 담당 직원만 보내 준다. 상급자인 관리자는 [내 담당 | 전체]
+  const showScope = isAdmin && isSupervisor;
+  const listRows = useMemo(
+    () => (showScope && scope === "mine" ? rows.filter((r) => r.isMine) : rows),
+    [rows, showScope, scope]
+  );
+  const viewableRows = useMemo(() => listRows.filter((r) => r.hasSubmitted), [listRows]);
+  // 회차 대상자 중 상급자가 없는 사람 (관리자에게만 — 전체 목록 기준)
+  const unassignedCount = isAdmin ? rows.filter((r) => r.supervisorCount === 0).length : 0;
 
   const openEmployee = (employeeId: number) => {
     if (!cycle) return;
@@ -326,8 +375,8 @@ export default function PerformanceAdminPage() {
   };
 
   const moveEmployee = (dir: -1 | 1) => {
-    const idx = submittedRows.findIndex((r) => r.employeeId === viewEmpId);
-    const next = submittedRows[idx + dir];
+    const idx = viewableRows.findIndex((r) => r.employeeId === viewEmpId);
+    const next = viewableRows[idx + dir];
     if (next) openEmployee(next.employeeId);
   };
 
@@ -341,7 +390,23 @@ export default function PerformanceAdminPage() {
   };
 
   const viewRow = rows.find((r) => r.employeeId === viewEmpId) ?? null;
-  const viewIdx = submittedRows.findIndex((r) => r.employeeId === viewEmpId);
+  const viewIdx = viewableRows.findIndex((r) => r.employeeId === viewEmpId);
+
+  /** 04 저장·확정·확정 취소, 검토 의견 저장 뒤 — 목록 배지와 열람 내용 다시 불러오기 */
+  const afterReviewChange = async () => {
+    const tasks: Promise<unknown>[] = [];
+    if (cycleId != null) tasks.push(loadRows(cycleId));
+    if (viewEmpId != null && viewQuarter) tasks.push(loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter));
+    await Promise.all(tasks);
+  };
+
+  const afterRevision = async () => {
+    setRevisionOpen(false);
+    showToast("수정을 요청했습니다.");
+    if (cycleId != null) await loadRows(cycleId);
+    if (viewEmpId != null && viewQuarter) await loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter);
+    loadCycles(cycleId);
+  };
 
   // ── 열람 패널 (데스크톱 오른쪽 / 모바일 전체 화면) ──
   const renderViewer = (mobile: boolean) => {
@@ -352,6 +417,50 @@ export default function PerformanceAdminPage() {
         </div>
       );
     }
+    const adminExtras =
+      sheet && isAdmin && viewQuarter ? (
+        <>
+          {sheet.status === "revision" && (
+            <div className="bg-purple-50 border border-purple-200 rounded-xl px-3 py-2 text-sm text-purple-800 whitespace-pre-wrap break-words">
+              수정 요청 중 · {sheet.revisionReason}
+              {sheet.revisionRequestedAt && (
+                <span className="block text-xs text-purple-700 mt-0.5">
+                  {formatByLine(sheet.revisionRequestedByName, sheet.revisionRequestedAt)}
+                </span>
+              )}
+            </div>
+          )}
+          {sheet.status === "submitted" &&
+            (sheet.review?.finalizedAt ? (
+              <p className="text-right text-xs text-gray-400">평가가 확정되어 수정 요청을 보낼 수 없습니다.</p>
+            ) : (
+              <div className="flex justify-end">
+                <button
+                  onClick={() => setRevisionOpen(true)}
+                  className="px-4 py-2.5 bg-white border border-purple-200 text-purple-700 rounded-xl text-sm font-semibold hover:bg-purple-50"
+                >
+                  수정 요청
+                </button>
+              </div>
+            ))}
+          {sheet.review && sheet.final && (
+            <PerfReviewPanel
+              key={sheetVersion}
+              employeeId={viewEmpId}
+              year={viewQuarter.year}
+              quarter={viewQuarter.quarter}
+              sheetStatus={sheet.status}
+              submittedAt={sheet.baseSubmittedAt}
+              review={sheet.review}
+              viewerName={sheet.viewerName ?? ""}
+              dirtyRef={reviewDirtyRef}
+              onChanged={afterReviewChange}
+              onReload={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter)}
+              showToast={showToast}
+            />
+          )}
+        </>
+      ) : null;
     return (
       <div className="space-y-4">
         <div className="flex items-center gap-2">
@@ -370,7 +479,7 @@ export default function PerformanceAdminPage() {
               </button>
               <button
                 onClick={() => moveEmployee(1)}
-                disabled={viewIdx < 0 || viewIdx >= submittedRows.length - 1}
+                disabled={viewIdx < 0 || viewIdx >= viewableRows.length - 1}
                 className="p-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-30"
                 aria-label="다음 직원"
               >
@@ -388,7 +497,7 @@ export default function PerformanceAdminPage() {
         {!viewRow.hasSubmitted ? (
           <div className="bg-gray-50 border border-gray-200 rounded-2xl px-4 py-6 text-center text-sm text-gray-500">
             <Lock size={18} className="mx-auto mb-2 text-gray-300" />
-            제출 전이라 내용을 볼 수 없습니다.
+            아직 초안이나 최종본을 제출하지 않아 내용을 볼 수 없습니다.
           </div>
         ) : sheetLoading && !sheet ? (
           <div className="flex justify-center py-16">
@@ -397,15 +506,15 @@ export default function PerformanceAdminPage() {
         ) : sheetError ? (
           <div className="text-sm text-rose-600">{sheetError}</div>
         ) : (
-          sheet && (
+          sheet &&
+          viewQuarter && (
             <div className={`space-y-4 ${sheetLoading ? "opacity-60" : ""}`}>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
-                <span>제출 {formatKstShort(sheet.submittedAt)}</span>
-                {sheet.history.length > 1 && viewQuarter && (
+              {sheet.history.length > 1 && (
+                <div className="flex justify-end">
                   <select
                     value={quarterKey(viewQuarter.year, viewQuarter.quarter)}
                     onChange={(e) => changeViewQuarter(e.target.value)}
-                    className="ml-auto px-2 py-1 border border-gray-200 rounded-lg text-xs bg-white"
+                    className="px-2 py-1 border border-gray-200 rounded-lg text-xs bg-white"
                     aria-label="다른 분기"
                   >
                     {sheet.history.map((h) => (
@@ -414,49 +523,20 @@ export default function PerformanceAdminPage() {
                       </option>
                     ))}
                   </select>
-                )}
-              </div>
-
-              {sheet.status === "revision" && (
-                <div className="bg-purple-50 border border-purple-200 rounded-xl px-3 py-2 text-sm text-purple-800 whitespace-pre-wrap break-words">
-                  수정 요청 중 · {sheet.revisionReason}
-                  {sheet.revisionRequestedAt && ` (${formatKstShort(sheet.revisionRequestedAt).split(" ")[0]})`}
                 </div>
               )}
-
-              <PerfSheetForm content={sheet.content} readOnly info={sheet.info} files={filesById(sheet.files ?? [])} />
-
-              {sheet.status === "submitted" &&
-                (sheet.review.finalizedAt ? (
-                  <p className="text-right text-xs text-gray-400">
-                    평가가 확정되어 수정 요청을 보낼 수 없습니다.
-                  </p>
-                ) : (
-                  <div className="flex justify-end">
-                    <button
-                      onClick={() => setRevisionOpen(true)}
-                      className="px-4 py-2.5 bg-white border border-purple-200 text-purple-700 rounded-xl text-sm font-semibold hover:bg-purple-50"
-                    >
-                      수정 요청
-                    </button>
-                  </div>
-                ))}
-
-              {viewEmpId != null && viewQuarter && (
-                <PerfReviewPanel
-                  key={sheetVersion}
-                  employeeId={viewEmpId}
-                  year={viewQuarter.year}
-                  quarter={viewQuarter.quarter}
-                  sheetStatus={sheet.status}
-                  review={sheet.review}
-                  viewerName={sheet.viewerName}
-                  dirtyRef={reviewDirtyRef}
-                  onChanged={afterReviewChange}
-                  onReload={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter)}
-                  showToast={showToast}
-                />
-              )}
+              <PerfReviewerViewer
+                key={`${viewEmpId}-${quarterKey(viewQuarter.year, viewQuarter.quarter)}`}
+                sheet={sheet}
+                employeeId={viewEmpId}
+                year={viewQuarter.year}
+                quarter={viewQuarter.quarter}
+                dirtyRef={feedbackDirtyRef}
+                onReloadSheet={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter)}
+                onFeedbackSaved={afterReviewChange}
+                showToast={showToast}
+                adminExtras={adminExtras}
+              />
             </div>
           )
         )}
@@ -464,20 +544,11 @@ export default function PerformanceAdminPage() {
     );
   };
 
-  /** 04 저장·확정·확정 취소 뒤 — 목록 배지와 열람 내용 다시 불러오기 */
-  const afterReviewChange = async () => {
-    const tasks: Promise<unknown>[] = [];
-    if (cycleId != null) tasks.push(loadRows(cycleId));
-    if (viewEmpId != null && viewQuarter) tasks.push(loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter));
-    await Promise.all(tasks);
-  };
-
-  const afterRevision = async () => {
-    setRevisionOpen(false);
-    showToast("수정을 요청했습니다.");
-    if (cycleId != null) await loadRows(cycleId);
-    if (viewEmpId != null && viewQuarter) await loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter);
-    loadCycles(cycleId);
+  const autoText = auto ? autoStatusText(auto, cycles) : null;
+  const counts = {
+    draft: listRows.filter((r) => r.draftSubmittedAt).length,
+    final: listRows.filter((r) => r.status === "submitted").length,
+    total: listRows.length,
   };
 
   return (
@@ -496,69 +567,92 @@ export default function PerformanceAdminPage() {
             성과 관리
             <PerfExampleBadge />
           </h1>
-          <p className="text-sm text-gray-500 mt-0.5">분기별 성과 제출 회차를 만들고 제출 현황을 확인합니다</p>
+          <p className="text-sm text-gray-500 mt-0.5">
+            {isAdmin
+              ? "분기별 성과 제출 회차를 만들고 초안·검토 의견·최종 제출 현황을 확인합니다"
+              : "담당 직원의 초안·최종본을 보고 검토 의견을 남깁니다"}
+          </p>
         </div>
-        {cycles.length > 0 && (
+        {(cycles.length > 0 || isAdmin) && (
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={cycleId ?? ""}
-              onChange={(e) => {
-                if (confirmLeave()) selectCycle(Number(e.target.value));
-              }}
-              className="px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white outline-none focus:ring-2 focus:ring-blue-200"
-            >
-              {cycles.map((c) => (
-                <option key={c.id} value={c.id}>{c.label}</option>
-              ))}
-            </select>
-            {cycle && (
-              <span className="text-sm text-gray-600">
-                제출 <span className="font-semibold text-gray-900">{cycle.submittedCount}</span> / {cycle.targetCount}
-                {" · "}
-                {cycleProgressLabel(cycle)}
-              </span>
+            {cycles.length > 0 && (
+              <select
+                value={cycleId ?? ""}
+                onChange={(e) => {
+                  if (confirmLeave()) selectCycle(Number(e.target.value));
+                }}
+                className="px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white outline-none focus:ring-2 focus:ring-blue-200"
+                aria-label="분기"
+              >
+                {cycles.map((c) => (
+                  <option key={c.id} value={c.id}>{c.label}</option>
+                ))}
+              </select>
             )}
-            <button
-              onClick={() => setCycleModal("create")}
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700"
-            >
-              <Plus size={14} />새 회차 만들기
-            </button>
-            <button
-              onClick={() => setCycleModal("edit")}
-              disabled={!cycle || rowsLoading}
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
-            >
-              <Settings size={14} />회차 설정
-            </button>
+            {cycle && viewerInfo && (
+              <span className="text-sm text-gray-600">{cycleCountsLabel(cycle, counts, viewerInfo.todayYmd)}</span>
+            )}
+            {isAdmin && (
+              <>
+                <button
+                  onClick={() => setCycleModal("create")}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700"
+                >
+                  <Plus size={14} />새 회차 만들기
+                </button>
+                <button
+                  onClick={() => setCycleModal("edit")}
+                  disabled={!cycle || rowsLoading}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <Settings size={14} />회차 설정
+                </button>
+                <button
+                  onClick={() => setSupervisorModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50"
+                >
+                  <Users size={14} />상급자 지정
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
 
-      {/* 자동 회차 생성 */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 bg-white rounded-2xl border border-gray-100 px-4 py-3">
-        <Toggle
-          on={auto?.enabled ?? false}
-          onChange={toggleAuto}
-          disabled={!auto || autoSaving}
-          label="자동 회차 생성"
-        />
-        <span className="text-sm font-semibold text-gray-900">자동 회차 생성</span>
-        <span className="flex-1 min-w-0 text-sm text-gray-500">
-          {auto && !loading
-            ? autoStatusText(auto, cycles)
-            : autoLoading || loading
-              ? "불러오는 중..."
-              : "설정을 불러오지 못했습니다."}
-        </span>
-        <button
-          onClick={() => setAutoModal(true)}
-          disabled={!auto || loading || autoSaving}
-          className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
-        >
-          <Settings size={14} />자동 설정
-        </button>
-      </div>
+      {/* 자동 회차 생성 (관리자) */}
+      {isAdmin && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 bg-white rounded-2xl border border-gray-100 px-4 py-3">
+          <Toggle
+            on={auto?.enabled ?? false}
+            onChange={toggleAuto}
+            disabled={!auto || autoSaving}
+            label="자동 회차 생성"
+          />
+          <span className="text-sm font-semibold text-gray-900">자동 회차 생성</span>
+          <span className={`flex-1 min-w-0 text-sm ${autoText?.error ? "text-rose-600" : "text-gray-500"}`}>
+            {autoText && !loading
+              ? autoText.text
+              : autoLoading || loading
+                ? "불러오는 중..."
+                : "설정을 불러오지 못했습니다."}
+          </span>
+          {unassignedCount > 0 && (
+            <button
+              onClick={() => setSupervisorModal(true)}
+              className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 hover:bg-amber-100"
+            >
+              이 회차 상급자 미지정 {unassignedCount}명
+            </button>
+          )}
+          <button
+            onClick={() => setAutoModal(true)}
+            disabled={!auto || loading || autoSaving}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
+          >
+            <Settings size={14} />자동 설정
+          </button>
+        </div>
+      )}
 
       {loadError && <div className="text-sm text-rose-600">{loadError}</div>}
 
@@ -570,27 +664,51 @@ export default function PerformanceAdminPage() {
       ) : cycles.length === 0 ? (
         <div className="bg-white rounded-2xl border border-gray-100 py-16 text-center">
           <p className="text-sm text-gray-500">아직 만든 회차가 없습니다.</p>
-          <button
-            onClick={() => setCycleModal("create")}
-            className="mt-4 inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700"
-          >
-            <Plus size={14} />회차 만들기
-          </button>
+          {isAdmin && (
+            <button
+              onClick={() => setCycleModal("create")}
+              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700"
+            >
+              <Plus size={14} />회차 만들기
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(280px,360px)_1fr] gap-4 items-start">
           {/* 대상자 목록 */}
           <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden">
-            <div className="px-4 py-3 bg-gray-50 border-b border-gray-100 text-xs font-semibold text-gray-500">
-              대상자 {rows.length}명
+            <div className="flex items-center gap-2 px-4 py-2.5 bg-gray-50 border-b border-gray-100">
+              <span className="flex-1 text-xs font-semibold text-gray-500">
+                {isAdmin ? "대상자" : "담당 직원"} {listRows.length}명
+              </span>
+              {showScope && (
+                <div className="inline-flex items-center gap-0.5 p-0.5 bg-gray-100 rounded-lg">
+                  {(["mine", "all"] as const).map((s) => (
+                    <button
+                      key={s}
+                      onClick={() => setScope(s)}
+                      aria-pressed={scope === s}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md ${
+                        scope === s ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"
+                      }`}
+                    >
+                      {s === "mine" ? "내 담당" : "전체"}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             {rowsLoading && rows.length === 0 ? (
               <div className="flex justify-center py-10">
                 <Loader2 className="animate-spin text-gray-400" size={22} />
               </div>
+            ) : listRows.length === 0 ? (
+              <p className="px-4 py-8 text-center text-sm text-gray-400">
+                {showScope && scope === "mine" ? "이 회차에 담당 직원이 없습니다." : "대상자가 없습니다."}
+              </p>
             ) : (
               <ul className={`max-h-[70vh] overflow-y-auto ${rowsLoading ? "opacity-60" : ""}`}>
-                {rows.map((r) => (
+                {listRows.map((r) => (
                   <li key={r.employeeId}>
                     <button
                       onClick={() => openEmployee(r.employeeId)}
@@ -604,7 +722,7 @@ export default function PerformanceAdminPage() {
                           {r.name}
                         </span>
                         <PerfStatusBadge status={r.status} />
-                        {r.reviewStatus !== "none" && (
+                        {isAdmin && r.reviewStatus && r.reviewStatus !== "none" && (
                           <span
                             className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
                               REVIEW_STATUS_META[r.reviewStatus].badgeClass
@@ -614,9 +732,14 @@ export default function PerformanceAdminPage() {
                           </span>
                         )}
                       </div>
-                      {r.submittedAt && (
-                        <p className="text-[11px] text-gray-400 mt-0.5">제출 {formatKstShort(r.submittedAt)}</p>
-                      )}
+                      <p className="text-[11px] text-gray-400 mt-0.5">
+                        {rowDetails(r).join(" · ")}
+                        {r.myFeedback && (
+                          <span className={`ml-1 font-semibold ${MY_FEEDBACK_META[r.myFeedback].textClass}`}>
+                            · {MY_FEEDBACK_META[r.myFeedback].label}
+                          </span>
+                        )}
+                      </p>
                     </button>
                   </li>
                 ))}
@@ -625,7 +748,7 @@ export default function PerformanceAdminPage() {
           </div>
 
           {/* 열람 — 데스크톱 */}
-          <div className="hidden lg:block bg-white rounded-2xl border border-gray-100 p-5 min-h-[300px]">
+          <div className="hidden lg:block min-w-0 bg-white rounded-2xl border border-gray-100 p-5 min-h-[300px]">
             {renderViewer(false)}
           </div>
         </div>
@@ -650,11 +773,24 @@ export default function PerformanceAdminPage() {
         />
       )}
 
+      {supervisorModal && (
+        <PerfSupervisorModal
+          onClose={() => setSupervisorModal(false)}
+          onSaved={async () => {
+            setSupervisorModal(false);
+            showToast("상급자 지정을 저장했습니다.");
+            const v = await loadCycles(cycleId);
+            if (v && cycleId != null) loadRows(cycleId);
+          }}
+        />
+      )}
+
       {cycleModal && defaults && !autoLoading && (
         <CycleModal
           mode={cycleModal}
           cycle={cycleModal === "edit" ? cycle : null}
           defaults={defaults}
+          auto={auto}
           employees={employees}
           statusRows={cycleModal === "edit" ? rows : []}
           existingKeys={cycles.map((c) => quarterKey(c.year, c.quarter))}
@@ -686,6 +822,87 @@ export default function PerformanceAdminPage() {
 // ── 자동 회차 설정 모달 (배경 클릭으로 닫히지 않음) ──
 const DEADLINE_WEEK_LABELS = ["첫 번째", "두 번째", "세 번째", "네 번째"];
 
+const HOLIDAY_MODE_OPTIONS: { value: PerfAutoHolidayMode; label: string }[] = [
+  { value: "earlier", label: "직전 근무일로 당김" },
+  { value: "later", label: "다음 근무일로 미룸" },
+  { value: "keep", label: "그대로 둠(공휴일에도 마감)" },
+];
+
+function parseHolidayMode(v: string): PerfAutoHolidayMode {
+  return v === "keep" || v === "later" ? v : "earlier";
+}
+
+/** 미리보기 날짜 옆 공휴일 표시 — "공휴일, 그대로" / "당김" / "미룸" */
+function HolidayNoteBadge({ note }: { note: HolidayNote }) {
+  if (!note) return null;
+  return (
+    <span className="ml-1 inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700">
+      {HOLIDAY_NOTE_LABELS[note]}
+    </span>
+  );
+}
+
+/** 마감 규칙 한 줄 — 분기 다음 달 N번째 X요일 + 공휴일 처리 */
+function DeadlineRuleInputs({
+  label,
+  week,
+  weekday,
+  holidayMode,
+  onWeek,
+  onWeekday,
+  onHolidayMode,
+}: {
+  label: string;
+  week: number;
+  weekday: number;
+  holidayMode: PerfAutoHolidayMode;
+  onWeek: (v: number) => void;
+  onWeekday: (v: number) => void;
+  onHolidayMode: (v: PerfAutoHolidayMode) => void;
+}) {
+  return (
+    <div>
+      <label className="block text-xs font-semibold text-gray-500 mb-1.5">{label}</label>
+      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+        <span className="shrink-0 text-sm text-gray-600">분기 다음 달</span>
+        <select
+          value={week}
+          onChange={(e) => onWeek(Number(e.target.value))}
+          className={`${INPUT_CLS} bg-white flex-1`}
+          aria-label={`${label} 주`}
+        >
+          {DEADLINE_WEEK_LABELS.map((l, i) => (
+            <option key={l} value={i + 1}>{l}</option>
+          ))}
+        </select>
+        <select
+          value={weekday}
+          onChange={(e) => onWeekday(Number(e.target.value))}
+          className={`${INPUT_CLS} bg-white flex-1`}
+          aria-label={`${label} 요일`}
+        >
+          {[1, 2, 3, 4, 5].map((d) => (
+            <option key={d} value={d}>{WEEKDAYS[d]}요일</option>
+          ))}
+        </select>
+      </div>
+      <div className="flex items-center gap-2 mt-2">
+        <span className="shrink-0 text-xs text-gray-500">공휴일이면</span>
+        <select
+          value={holidayMode}
+          onChange={(e) => onHolidayMode(parseHolidayMode(e.target.value))}
+          className={`${INPUT_CLS} bg-white`}
+          aria-label={`${label}이 공휴일이면`}
+        >
+          {HOLIDAY_MODE_OPTIONS.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+      </div>
+    </div>
+  );
+}
+
 /** 미리보기 배지 — 표시할 것이 없으면 null */
 function previewBadge(p: PreviewCycle, enabled: boolean): { label: string; cls: string } | null {
   if (p.status === "exists") return { label: "이미 회차 있음", cls: "bg-gray-100 text-gray-500" };
@@ -712,6 +929,9 @@ function AutoCycleModal({
   const [weekday, setWeekday] = useState(view.deadlineWeekday);
   const [openDays, setOpenDays] = useState(String(view.openDaysBefore));
   const [holidayMode, setHolidayMode] = useState(view.holidayMode);
+  const [draftWeek, setDraftWeek] = useState(view.draftWeek);
+  const [draftWeekday, setDraftWeekday] = useState(view.draftWeekday);
+  const [draftHolidayMode, setDraftHolidayMode] = useState(view.draftHolidayMode);
   const [excluded, setExcluded] = useState<Set<number>>(() => new Set(view.excludeEmployeeIds));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -721,6 +941,9 @@ function AutoCycleModal({
     deadlineWeekday: weekday,
     openDaysBefore: Number(openDays),
     holidayMode,
+    draftWeek,
+    draftWeekday,
+    draftHolidayMode,
   };
   const ruleError = checkPerfAutoRule(rule);
   const preview = ruleError ? [] : autoPreview(view, rule, cycles);
@@ -761,37 +984,30 @@ function AutoCycleModal({
             <span className="text-sm text-gray-800">자동 생성 사용</span>
           </div>
 
-          <div>
-            <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 마감</label>
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 text-sm text-gray-600">분기 다음 달</span>
-              <select
-                value={week}
-                onChange={(e) => setWeek(Number(e.target.value))}
-                className={`${INPUT_CLS} bg-white`}
-                aria-label="마감 주"
-              >
-                {DEADLINE_WEEK_LABELS.map((label, i) => (
-                  <option key={label} value={i + 1}>{label}</option>
-                ))}
-              </select>
-              <select
-                value={weekday}
-                onChange={(e) => setWeekday(Number(e.target.value))}
-                className={`${INPUT_CLS} bg-white`}
-                aria-label="마감 요일"
-              >
-                {[1, 2, 3, 4, 5].map((d) => (
-                  <option key={d} value={d}>{WEEKDAYS[d]}요일</option>
-                ))}
-              </select>
-            </div>
-          </div>
+          <DeadlineRuleInputs
+            label="초안 마감"
+            week={draftWeek}
+            weekday={draftWeekday}
+            holidayMode={draftHolidayMode}
+            onWeek={setDraftWeek}
+            onWeekday={setDraftWeekday}
+            onHolidayMode={setDraftHolidayMode}
+          />
+
+          <DeadlineRuleInputs
+            label="최종 마감"
+            week={week}
+            weekday={weekday}
+            holidayMode={holidayMode}
+            onWeek={setWeek}
+            onWeekday={setWeekday}
+            onHolidayMode={setHolidayMode}
+          />
 
           <div>
             <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 시작</label>
             <div className="flex items-center gap-2 text-sm text-gray-600">
-              마감
+              최종 마감
               <div className="w-20">
                 <input
                   type="number"
@@ -800,25 +1016,12 @@ function AutoCycleModal({
                   value={openDays}
                   onChange={(e) => setOpenDays(e.target.value)}
                   className={INPUT_CLS}
-                  aria-label="마감 며칠 전"
+                  aria-label="최종 마감 며칠 전"
                 />
               </div>
               일 전부터
             </div>
             {ruleError && <p className="text-xs text-rose-600 mt-1.5">{ruleError}</p>}
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-gray-500 mb-1.5">마감일이 공휴일이면</label>
-            <select
-              value={holidayMode}
-              onChange={(e) => setHolidayMode(e.target.value === "keep" ? "keep" : "earlier")}
-              className={`${INPUT_CLS} bg-white`}
-              aria-label="마감일이 공휴일이면"
-            >
-              <option value="earlier">직전 근무일로 당김</option>
-              <option value="keep">그대로 둠(공휴일에도 마감)</option>
-            </select>
           </div>
 
           <div>
@@ -854,14 +1057,14 @@ function AutoCycleModal({
                       key={quarterKey(p.year, p.quarter)}
                       className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm text-gray-800"
                     >
-                      <span className="flex-1">
-                        {quarterLabel(p.year, p.quarter)} · {formatAutoPeriod(p)}
-                      </span>
-                      {p.holidayShifted && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700">
-                          공휴일로 당김
+                      <span className="flex-1 min-w-0">
+                        <span className="font-semibold">{quarterLabel(p.year, p.quarter)}</span>
+                        <span className="block text-xs text-gray-600 mt-0.5 space-x-2">
+                          <span>시작 {formatMonthDay(p.submitStart, true)}<HolidayNoteBadge note={p.startHoliday} /></span>
+                          <span>초안 {formatMonthDay(p.draftEnd, true)}<HolidayNoteBadge note={p.draftHoliday} /></span>
+                          <span>최종 {formatMonthDay(p.submitEnd, true)}<HolidayNoteBadge note={p.finalHoliday} /></span>
                         </span>
-                      )}
+                      </span>
                       {badge && (
                         <span
                           className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${badge.cls}`}
@@ -913,6 +1116,7 @@ function CycleModal({
   mode,
   cycle,
   defaults,
+  auto,
   employees,
   statusRows,
   existingKeys,
@@ -923,6 +1127,8 @@ function CycleModal({
   mode: "create" | "edit";
   cycle: CycleItem | null;
   defaults: CycleDefaults;
+  /** 자동 회차 설정 — 만들기 창이 고른 분기의 세 날짜를 이 규칙으로 채운다 (못 불러왔거나 검사에 걸리면 기본값) */
+  auto: PerfAutoSettingsView | null;
   employees: EmployeeOption[];
   statusRows: StatusRow[];
   existingKeys: string[];
@@ -932,13 +1138,28 @@ function CycleModal({
   onSaved: (cycleId: number | null, msg: string) => void;
 }) {
   const isEdit = mode === "edit" && !!cycle;
+  const autoRuleOk = !!auto && !checkPerfAutoRule(auto);
+  /** 만들기 — 고른 분기의 시작·초안·최종을 자동 설정 규칙으로. 못 쓰면 오늘부터 기본 일수, 초안 마감 비움 */
+  const suggestDates = (y: number, q: number) => {
+    if (auto && autoRuleOk && q >= 1 && q <= 4 && Number.isInteger(y)) {
+      const d = autoCycleDates({ year: y, quarter: q }, auto, new Set(auto.holidays));
+      return { start: d.submitStart, draft: d.draftEnd, end: d.submitEnd };
+    }
+    return { start: defaults.todayYmd, draft: "", end: addDaysYmd(defaults.todayYmd, defaults.submitDays - 1) };
+  };
+  const initial = isEdit
+    ? { start: cycle!.submitStart, draft: cycle!.draftEnd ?? "", end: cycle!.submitEnd }
+    : suggestDates(defaults.suggestedYear, defaults.suggestedQuarter);
   const [year, setYear] = useState(isEdit ? cycle!.year : defaults.suggestedYear);
   const [quarter, setQuarter] = useState(isEdit ? cycle!.quarter : defaults.suggestedQuarter);
-  const [start, setStart] = useState(isEdit ? cycle!.submitStart : defaults.todayYmd);
-  const [end, setEnd] = useState(
-    isEdit ? cycle!.submitEnd : addDaysYmd(defaults.todayYmd, defaults.submitDays - 1)
-  );
+  const [start, setStart] = useState(initial.start);
+  const [draftEnd, setDraftEnd] = useState(initial.draft);
+  const [end, setEnd] = useState(initial.end);
+  // 사용자가 날짜를 고치기 전까지는 분기를 바꾸면 다시 채운다
+  const [datesTouched, setDatesTouched] = useState(isEdit);
   const [endTouched, setEndTouched] = useState(isEdit);
+  // 이미 초안 마감이 있는 회차는 지울 수 없다 (없던 회차에는 넣을 수 있다)
+  const draftRequired = !isEdit || !!cycle?.draftEnd;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -986,19 +1207,36 @@ function CycleModal({
   const selectAll = (on: boolean) =>
     setChecked(on ? new Set(options.map((o) => o.id)) : new Set(locked));
 
+  const changeQuarter = (y: number, q: number) => {
+    setYear(y);
+    setQuarter(q);
+    if (datesTouched) return;
+    const d = suggestDates(y, q);
+    setStart(d.start);
+    setDraftEnd(d.draft);
+    setEnd(d.end);
+  };
+
   const changeStart = (v: string) => {
     setStart(v);
-    if (!endTouched && v) setEnd(addDaysYmd(v, defaults.submitDays - 1));
+    setDatesTouched(true);
+    if (!endTouched && !autoRuleOk && v) setEnd(addDaysYmd(v, defaults.submitDays - 1));
   };
 
   const save = async () => {
     setError("");
     if (!start || !end) return setError("제출 기간을 입력해 주세요.");
-    if (start > end) return setError("제출 시작일은 마감일보다 늦을 수 없습니다.");
+    const dateError = checkCycleDates({ submitStart: start, draftEnd, submitEnd: end }, { draftRequired });
+    if (dateError) return setError(dateError);
     if (checked.size === 0) return setError("대상자를 1명 이상 선택해 주세요.");
     setSaving(true);
     try {
-      const body = { submitStart: start, submitEnd: end, targetEmployeeIds: Array.from(checked) };
+      const body = {
+        submitStart: start,
+        draftEnd: draftEnd || null,
+        submitEnd: end,
+        targetEmployeeIds: Array.from(checked),
+      };
       const res = await fetch(isEdit ? `/api/performance/cycles/${cycle!.id}` : "/api/performance/cycles", {
         method: isEdit ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
@@ -1054,7 +1292,7 @@ function CycleModal({
               <input
                 type="number"
                 value={year}
-                onChange={(e) => setYear(Number(e.target.value))}
+                onChange={(e) => changeQuarter(Number(e.target.value), quarter)}
                 disabled={isEdit}
                 className={INPUT_CLS}
               />
@@ -1063,7 +1301,7 @@ function CycleModal({
               <label className="block text-xs font-semibold text-gray-500 mb-1.5">분기</label>
               <select
                 value={quarter}
-                onChange={(e) => setQuarter(Number(e.target.value))}
+                onChange={(e) => changeQuarter(year, Number(e.target.value))}
                 disabled={isEdit}
                 className={`${INPUT_CLS} bg-white`}
               >
@@ -1079,24 +1317,47 @@ function CycleModal({
             dupQuarter && <p className="text-xs text-rose-600 -mt-2">이미 같은 분기 회차가 있습니다.</p>
           )}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 시작</label>
               <input type="date" value={start} onChange={(e) => changeStart(e.target.value)} className={INPUT_CLS} />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-gray-500 mb-1.5">제출 마감</label>
+              <label className="block text-xs font-semibold text-gray-500 mb-1.5">
+                초안 마감{draftRequired && <span className="text-rose-500 ml-0.5">*</span>}
+              </label>
+              <input
+                type="date"
+                value={draftEnd}
+                onChange={(e) => {
+                  setDraftEnd(e.target.value);
+                  setDatesTouched(true);
+                }}
+                className={INPUT_CLS}
+                aria-label="초안 마감"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-gray-500 mb-1.5">최종 마감</label>
               <input
                 type="date"
                 value={end}
                 onChange={(e) => {
                   setEnd(e.target.value);
                   setEndTouched(true);
+                  setDatesTouched(true);
                 }}
                 className={INPUT_CLS}
+                aria-label="최종 마감"
               />
             </div>
           </div>
+          <p className="text-[11px] text-gray-400 -mt-2">
+            제출 시작 ≤ 초안 마감 &lt; 최종 마감
+            {isEdit && !cycle?.draftEnd
+              ? " · 초안 마감을 넣으면 초안 → 검토 의견 → 최종의 3단계가 되고, 대상자에게 일정 안내가 한 번 갑니다. 최종 제출한 직원이 있으면 넣을 수 없습니다."
+              : ""}
+          </p>
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
@@ -1126,7 +1387,7 @@ function CycleModal({
                   />
                   <span className="text-xs text-gray-400 w-20 truncate">{e.departmentName ?? "-"}</span>
                   <span className="flex-1 text-gray-800">{e.name}</span>
-                  {locked.has(e.id) && <span className="text-[11px] text-gray-400">제출함</span>}
+                  {locked.has(e.id) && <span className="text-[11px] text-gray-400">제출 이력 있음</span>}
                 </label>
               ))}
             </div>

@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { sendEmail } from "@/lib/email";
+import { notifyChannelOn } from "@/lib/notify-defaults";
 
 interface CreateNotificationArgs {
   employeeIds: number[];
@@ -26,9 +27,9 @@ function clipForColumn(value: string, max: number): string {
   return chars.slice(0, max - 1).join("") + "…";
 }
 
-// 전역 정책(policy_settings)에서 이 type의 앱/이메일 on 여부를 읽는다.
-// 키 규칙: notify_{type}_app / notify_{type}_email. 값은 'true'/'false' 문자열.
-// 키가 없으면 기본값: 앱=true(수신), 이메일=false(미수신) — 안전.
+// 전역 정책(policy_settings)에서 이 type의 앱/이메일/푸시 on 여부를 읽는다.
+// 키 규칙: notify_{type}_app / notify_{type}_email / notify_{type}_push. 값은 'true'/'false' 문자열.
+// 키가 없으면 기본값(lib/notify-defaults, 알림 설정 화면과 공용): 앱=켜짐, 푸시=켜짐, 이메일=꺼짐.
 async function getChannelFlags(type: string): Promise<{ app: boolean; email: boolean; push: boolean }> {
   const appKey = `notify_${type}_app`;
   const emailKey = `notify_${type}_email`;
@@ -38,13 +39,10 @@ async function getChannelFlags(type: string): Promise<{ app: boolean; email: boo
     select: { key: true, value: true },
   });
   const map = new Map(rows.map((r) => [r.key, r.value]));
-  const appRaw = map.get(appKey);
-  const emailRaw = map.get(emailKey);
-  const pushRaw = map.get(pushKey);
   return {
-    app: appRaw !== undefined ? appRaw === "true" : true,    // 기본 켜짐
-    email: emailRaw !== undefined ? emailRaw === "true" : false, // 기본 꺼짐
-    push: pushRaw !== undefined ? pushRaw === "true" : true,  // 기본 켜짐
+    app: notifyChannelOn("app", map.get(appKey)),
+    email: notifyChannelOn("email", map.get(emailKey)),
+    push: notifyChannelOn("push", map.get(pushKey)),
   };
 }
 

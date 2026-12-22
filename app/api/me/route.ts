@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireSession, isAdminSession, isCeoSession } from "@/lib/auth-helpers";
+import { isPerfSupervisor } from "@/lib/performance/server";
 
 // GET /api/me
 // 현재 로그인 세션 기반 본인 정보 반환.
 // useCurrentEmployee 훅이 이 엔드포인트를 호출한다.
+// isPerfSupervisor = 성과 상급자로 지정돼 담당 직원(재직자)이 1명 이상인지 — "성과 관리" 메뉴 표시(lib/menus).
 export async function GET() {
   const r = await requireSession();
   if (!r.ok) return r.response;
@@ -31,6 +33,7 @@ export async function GET() {
       isAdmin,
       isCeo,
       isMapped: false,
+      isPerfSupervisor: false,
     });
   }
 
@@ -59,6 +62,7 @@ export async function GET() {
       isAdmin,
       isCeo,
       isMapped: false,
+      isPerfSupervisor: false,
     });
   }
 
@@ -77,5 +81,6 @@ export async function GET() {
     isAdmin,
     isCeo,
     isMapped: true,
+    isPerfSupervisor: employee.isActive ? await isPerfSupervisor(employee.id) : false,
   });
 }

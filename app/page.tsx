@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useSession } from "next-auth/react";
 import { Menu } from "lucide-react";
 import Sidebar from "@/components/Sidebar";
-import { DEFAULT_PAGE, isAdminOnlyPage, isPageId, type PageId } from "@/lib/menus";
+import { DEFAULT_PAGE, canOpenPage, isPageId, needsPerfSupervisorCheck, type PageId } from "@/lib/menus";
 import { readPageParam, writePageParam, recordMenuUsage } from "@/lib/launcher";
 import NotificationBell from "@/components/NotificationBell";
 import ThemeToggle from "@/components/ThemeToggle";
@@ -86,14 +86,19 @@ export default function Home() {
   const isMapped = me?.isMapped ?? false;
   const showNotMapped = !meLoading && !isAdmin && !isMapped;
 
-  // admin이 아닌데 admin 전용 페이지로 가려고 하면 대시보드로 강제 이동 (사용 기록 안 보냄)
+  // 열 수 없는 화면(관리자 메뉴 등)으로 가려고 하면 대시보드로 강제 이동 (사용 기록 안 보냄). 규칙은 lib/menus 의 canOpenPage.
   // 세션 로딩 중엔 role 을 모르므로 기다린다 — 관리자의 ?page=<관리자 메뉴> 진입이 대시보드로 튕기지 않게.
+  // 성과 상급자에게 열리는 화면(성과 관리)은 /api/me 응답까지 기다린다.
+  const isPerfSupervisor = me?.isPerfSupervisor ?? false;
+  const menuViewer = { isAdmin, isPerfSupervisor };
+  const waitingViewer =
+    sessionStatus === "loading" || (!isAdmin && meLoading && needsPerfSupervisorCheck(page));
   useEffect(() => {
-    if (sessionStatus === "loading") return;
-    if (!isAdmin && isAdminOnlyPage(page)) {
+    if (waitingViewer) return;
+    if (!canOpenPage(page, { isAdmin, isPerfSupervisor })) {
       setPage("dashboard");
     }
-  }, [sessionStatus, isAdmin, page]);
+  }, [waitingViewer, isAdmin, isPerfSupervisor, page]);
 
   // 사용자 조작(사이드바·대시보드 카드·알림 클릭)으로 화면을 바꾸는 유일한 경로.
   // 실제로 다른 메뉴로 옮겼을 때만 포털에 사용 기록 1건을 보낸다.
@@ -101,10 +106,10 @@ export default function Home() {
     (next: PageId) => {
       if (next === page) return;
       setPage(next);
-      if (!isAdmin && isAdminOnlyPage(next)) return; // 가드가 되돌릴 화면은 기록하지 않음
+      if (!canOpenPage(next, { isAdmin, isPerfSupervisor })) return; // 가드가 되돌릴 화면은 기록하지 않음
       recordMenuUsage(next);
     },
-    [page, isAdmin],
+    [page, isAdmin, isPerfSupervisor],
   );
 
   const renderPage = () => {
@@ -117,8 +122,12 @@ export default function Home() {
         />
       );
     }
+    // 권한 확인 중이면 대시보드 대신 빈 화면 (성과 상급자의 ?page=performance-admin 진입)
+    if (waitingViewer && !canOpenPage(page, menuViewer)) {
+      return <div className="p-6 text-sm text-gray-400">불러오는 중...</div>;
+    }
     // 권한 부족 가드 (effect 동기화 전 한 프레임 보호)
-    if (!isAdmin && isAdminOnlyPage(page)) {
+    if (!canOpenPage(page, menuViewer)) {
       return <DashboardPage onNavigate={navigate} />;
     }
     switch (page) {
@@ -153,6 +162,7 @@ export default function Home() {
         onClose={() => setSidebarOpen(false)}
         userName={userName}
         userRole={userRole}
+        isPerfSupervisor={isPerfSupervisor}
       />
 
       <main className="flex-1 flex flex-col min-w-0">
