@@ -17,6 +17,11 @@ const week = (start: string, end: string, offDays: number[] = []): Point[] =>
   );
 
 const EMP = 8;
+const EMP2 = 9; // EMP 와 같은 패턴 A
+const EMP3 = 10; // 다른 패턴 B
+// 연구미팅 참여 (직원별) — 정책: 격주 아님, 매주 목요일 10:00~19:00
+let attends: Record<number, boolean> = {};
+let rmPolicy = false;
 const d = (ymd: string) => new Date(`${ymd}T00:00:00.000Z`);
 const kst = (ymd: string, hhmm: string) => new Date(`${ymd}T${hhmm}:00+09:00`);
 
@@ -99,14 +104,41 @@ const db = {
       }),
   employee: {
     findUnique: async ({ where }: { where: { id: number } }) =>
-      where.id === EMP ? { id: EMP, name: "황직원", isActive: true, departmentId: 3, attendsResearchMeeting: false } : null,
+      [EMP, EMP2, EMP3].includes(where.id)
+        ? { id: where.id, name: `직원${where.id}`, isActive: true, departmentId: 3, attendsResearchMeeting: !!attends[where.id] }
+        : null,
+    update: async ({ where, data }: { where: { id: number }; data: { attendsResearchMeeting: boolean } }) => {
+      attends[where.id] = data.attendsResearchMeeting;
+      return { id: where.id };
+    },
   },
   shiftPattern: {
-    findUnique: async ({ where }: { where: { id: number } }) => patterns.find((p) => p.id === where.id) ?? null,
+    findUnique: async ({ where }: { where: { id?: number; name?: string } }) =>
+      patterns.find((p) => (where.id !== undefined ? p.id === where.id : p.name === where.name)) ?? null,
+    update: async ({ where, data }: { where: { id: number }; data: Partial<Pattern> }) => {
+      const p = patterns.find((x) => x.id === where.id)!;
+      Object.assign(p, data);
+      return p;
+    },
+  },
+  codeLookup: {
+    findMany: async ({ where }: { where: { code: { in: string[] } } }) =>
+      where.code.in.filter((c) => c === "day" || c === "off").map((code) => ({ code })),
   },
   employeeShift: {
     findUnique: async ({ where }: { where: { id: number } }) => shifts.find((s) => s.id === where.id) ?? null,
-    findMany: async ({ where }: { where: { employeeId: number } }) => shifts.filter((s) => s.employeeId === where.employeeId),
+    findMany: async ({
+      where,
+    }: {
+      where: { employeeId?: number; patternId?: number; OR?: ({ endDate: null } | { endDate: { gte: Date } })[] };
+    }) =>
+      shifts.filter(
+        (s) =>
+          (where.employeeId === undefined || s.employeeId === where.employeeId) &&
+          (where.patternId === undefined || s.patternId === where.patternId) &&
+          (!where.OR ||
+            where.OR.some((o) => (o.endDate === null ? s.endDate === null : s.endDate !== null && s.endDate >= o.endDate.gte)))
+      ),
     create: async ({ data }: { data: Omit<Shift, "id"> }) => {
       const row: Shift = { id: ++shiftSeq, ...data, endDate: data.endDate ?? null };
       shifts.push(row);
@@ -129,7 +161,19 @@ const db = {
     },
   },
   attendanceDaily: { findUnique: async () => null },
-  policySetting: { findMany: async () => [], findUnique: async () => null },
+  policySetting: {
+    findMany: async ({ where }: { where?: { key?: { startsWith?: string } } } = {}) =>
+      rmPolicy && where?.key?.startsWith === "research_meeting_"
+        ? [
+            { key: "research_meeting_weekday", value: "4" },
+            { key: "research_meeting_interval_weeks", value: "1" },
+            { key: "research_meeting_anchor_date", value: "2026-12-03" },
+            { key: "research_meeting_start", value: "10:00" },
+            { key: "research_meeting_end", value: "19:00" },
+          ]
+        : [],
+    findUnique: async () => null,
+  },
   calendarSource: { findUnique: async ({ where }: { where: { id: number } }) => ({ id: where.id, calendarId: "cal@group" }) },
   attendanceRequest: {
     findMany: async ({ where }: { where: ReqWhere }) => {
@@ -174,6 +218,8 @@ mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-22T10:00:00+09:00") 
 
 const { PUT: shiftPUT, POST: shiftPOST, DELETE: shiftDELETE } = await import("@/app/api/employee-shifts/route");
 const { changeMyShift } = await import("@/lib/my-shift");
+const { PUT: patternPUT } = await import("@/app/api/shifts/route");
+const { PUT: rmPUT } = await import("@/app/api/employees/research-meeting/route");
 
 const A = 1; // 09~18 월~금
 const B = 2; // 07~16 월~목, 금 휴무
@@ -210,6 +256,8 @@ beforeEach(() => {
   ];
   shifts = [{ id: 1, employeeId: EMP, patternId: A, startDate: d("2026-11-02"), endDate: null }];
   shiftSeq = 1;
+  attends = {};
+  rmPolicy = false;
   requests = [];
   nextReqId = 0;
   failFindRequests = false;
@@ -316,4 +364,116 @@ test("본인 시프트 변경(changeMyShift)도 저장 뒤 반차를 맞춘다",
   assert.equal(r.ok, true);
   assert.equal(hm(thu), "07:00~11:00");
   assert.equal(notifications.length, 1);
+});
+
+// ── 시프트 패턴 수정·연구미팅 참여 변경 ──
+
+async function patternPut(id: number, body: Record<string, unknown>) {
+  const req = new Request(`http://localhost/api/shifts?id=${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }) as unknown as NextRequest;
+  const res = await patternPUT(req);
+  return { status: res.status, body: await res.json() };
+}
+async function rmPut(employeeId: number, value: boolean) {
+  const res = await rmPUT(
+    new Request("http://localhost/api/employees/research-meeting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ employeeId, attends: value }),
+    })
+  );
+  return { status: res.status, body: await res.json() };
+}
+function setupTwoOnA() {
+  shifts = [
+    { id: 1, employeeId: EMP, patternId: A, startDate: d("2026-11-02"), endDate: null },
+    { id: 2, employeeId: EMP2, patternId: A, startDate: d("2026-11-02"), endDate: null },
+    { id: 3, employeeId: EMP3, patternId: B, startDate: d("2026-11-02"), endDate: null },
+    // 패턴 A 를 썼지만 지난달에 끝난 배정 — 대상 아님 (지금은 B)
+    { id: 4, employeeId: EMP3, patternId: A, startDate: d("2026-10-01"), endDate: d("2026-11-01") },
+  ];
+  shiftSeq = 4;
+}
+
+test("패턴 시각을 고치면 그 패턴을 쓰는 직원 둘 다 맞춰지고, 다른 패턴 직원은 그대로, 직원마다 알림", async () => {
+  setupTwoOnA();
+  const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00" });
+  const r2 = addReq({ ymd: "2026-12-28", code: "HALF_PM", in: "14:00", out: "18:00", employeeId: EMP2 });
+  const r3 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "07:00", out: "11:00", employeeId: EMP3 });
+  const edited = addReq({ ymd: "2026-12-29", code: "HALF_AM", in: "09:00", out: "13:30", employeeId: EMP2 }); // 관리자가 고친 것
+  const r = await patternPut(A, { schedule: week("08:00", "17:00") });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(hm(r1), "08:00~13:00");
+  assert.equal(hm(r2), "12:00~17:00"); // 절반 지점 = 점심 시작 → 오후반차는 점심 시작부터
+  assert.equal(hm(r3), "07:00~11:00");
+  assert.equal(hm(edited), "09:00~13:30");
+  assert.deepEqual(notifications.map((n) => n.employeeIds).sort(), [[EMP], [EMP2]]);
+});
+
+test("이름·설명만 바꾸면 아무 일 없음", async () => {
+  setupTwoOnA();
+  const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00" });
+  const before = requests.length;
+  const r = await patternPut(A, { name: "주간 근무", description: "설명" });
+  assert.equal(r.status, 200);
+  assert.equal(patterns[0].name, "주간 근무");
+  assert.equal(hm(r1), "09:00~14:00");
+  assert.equal(requests.length, before);
+  assert.equal(notifications.length, 0);
+});
+
+test("시각이 실제로 같으면(같은 schedule 다시 저장) 바뀌는 것 없음", async () => {
+  setupTwoOnA();
+  const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00" });
+  assert.equal((await patternPut(A, { schedule: week("09:00", "18:00"), cycleDays: 7 })).status, 200);
+  assert.equal(hm(r1), "09:00~14:00");
+  assert.equal(notifications.length, 0);
+});
+
+test("패턴을 비활성화하면 미배정(09:00~18:00) 기준으로 맞춘다", async () => {
+  shifts = [{ id: 1, employeeId: EMP, patternId: B, startDate: d("2026-11-02"), endDate: null }];
+  const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "07:00", out: "11:00" });
+  const r = await patternPut(B, { isActive: false });
+  assert.equal(r.status, 200);
+  assert.equal(patterns.find((p) => p.id === B)!.isActive, false);
+  assert.equal(hm(r1), "09:00~14:00");
+});
+
+test("캘린더·알림이 실패해도 패턴 저장은 성공, 반차 시각도 저장", async () => {
+  setupTwoOnA();
+  calendarFails = true;
+  notifyFails = true;
+  const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00", externalEventId: "ev1", calendarSourceId: 5 });
+  const r = await patternPut(A, { schedule: week("08:00", "17:00") });
+  assert.equal(r.status, 200);
+  assert.deepEqual(patterns[0].schedule, week("08:00", "17:00"));
+  assert.equal(hm(r1), "08:00~13:00");
+});
+
+test("반차 조회가 실패해도 패턴 저장은 성공", async () => {
+  setupTwoOnA();
+  failFindRequests = true;
+  const r = await patternPut(A, { schedule: week("08:00", "17:00") });
+  assert.equal(r.status, 200);
+  assert.deepEqual(patterns[0].schedule, week("08:00", "17:00"));
+});
+
+test("연구미팅 참여 켜기·끄기 — 연구미팅일(목) 반차가 그날 기준으로 맞춰지고 다른 날은 그대로", async () => {
+  rmPolicy = true;
+  const thu = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00" }); // 목요일 — 연구미팅일
+  const mon = addReq({ ymd: "2026-12-28", code: "HALF_AM", in: "09:00", out: "14:00" });
+  // 켜기 — 목요일 10:00~19:00 → 오전 10:00~15:00
+  assert.equal((await rmPut(EMP, true)).status, 200);
+  assert.equal(attends[EMP], true);
+  assert.equal(hm(thu), "10:00~15:00");
+  assert.equal(hm(mon), "09:00~14:00");
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].body, "시프트가 바뀌어 12/24 오전반차 시각이 09:00~14:00 → 10:00~15:00 으로 변경되었습니다.");
+  // 끄기 — 원래 시프트로
+  assert.equal((await rmPut(EMP, false)).status, 200);
+  assert.equal(hm(thu), "09:00~14:00");
+  assert.equal(notifications.length, 2);
 });

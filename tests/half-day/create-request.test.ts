@@ -117,7 +117,12 @@ test("반차 → 그날 시프트 기준 (09~18 → 오후 14:00~18:00), 응답 
   assert.equal(kstHM(created[0].correctedCheckOut), "18:00");
 });
 
-test("기대값 표대로 저장 (오전반차)", async () => {
+test("기대값 표대로 저장 (오전반차), 절반 지점이 점심 시작인 시프트의 오후반차는 점심 시작부터", async () => {
+  for (const [sh, eh, wantIn] of [["08:00", "17:00", "12:00"], ["07:00", "18:00", "12:00"], ["09:00", "18:00", "14:00"]] as const) {
+    assignment = { schedule: week(sh, eh) };
+    const pm = await chat({ category: "오후반차", startDate: MON, endDate: MON });
+    assert.deepEqual([pm.body.correctedCheckIn, pm.body.correctedCheckOut], [wantIn, eh], `${sh}~${eh}`);
+  }
   const table: [string, string, string, string][] = [
     ["08:00", "17:00", "08:00", "13:00"],
     ["07:00", "16:00", "07:00", "11:00"],

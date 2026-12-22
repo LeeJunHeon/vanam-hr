@@ -5,8 +5,10 @@
 //  - 점심 = 정책 lunch_start / lunch_end (lib/attendance-policy 와 같은 키). 행이 없거나 HH:MM 이 아니면 12:00 / 13:00.
 //  - 실제 근무시간 = 시프트 길이 − 점심과 겹치는 시간. 그 절반(홀수 분이면 내림)이 되는 시각이 경계다.
 //    점심이 시프트와 안 겹치면 그냥 반으로, 일부만 겹치면 겹친 만큼만 뺀다.
-//    절반 지점이 점심 시작과 정확히 겹치면 점심 끝을 경계로 한다.
 //  - 오전반차(HALF_AM) = 시작 ~ 경계, 오후반차(HALF_PM) = 경계 ~ 종료.
+//    단, 절반 지점이 점심 시작과 정확히 같으면 오전반차 끝 = 점심 끝, 오후반차 시작 = 점심 시작
+//    (예: 08~17 → 오전 08:00~13:00 / 오후 12:00~17:00). 점심을 공제하지 않는 정책에서도
+//    절반만 일하고 점심 시작에 퇴근한 오후반차가 조퇴가 되지 않게 한다. split 은 오전반차 끝.
 //  - 시프트 미배정은 09:00~18:00 으로 보고 같은 계산.
 //  - 휴무일·공휴일, 자정을 넘는 시프트(종료 ≤ 시작), 시프트 조회 실패는 계산 불가.
 // 근태 판정(aggregator·lib/attendance-judge)은 저장된 신청 시각을 쓴다.
@@ -77,11 +79,13 @@ export function halfDayTimes(
   if (half < beforeLunch) split = s + half;
   else if (overlap > 0) split = Math.max(le, s) + (half - beforeLunch); // 절반 = 점심 시작이면 점심 끝
   else split = s + half;
+  // 절반 지점이 점심 시작과 정확히 같을 때만 — 오후반차는 점심 시작부터
+  const pmStart = overlap > 0 && ls > s && half === beforeLunch ? ls : split;
 
   const start = toHHMM(s);
   const end = toHHMM(e);
   const mid = toHHMM(split);
-  return { HALF_AM: { in: start, out: mid }, HALF_PM: { in: mid, out: end }, split: mid };
+  return { HALF_AM: { in: start, out: mid }, HALF_PM: { in: toHHMM(pmStart), out: end }, split: mid };
 }
 
 /** 그날 시프트 상태 (서버가 직원·날짜로 구해 넘긴다) */

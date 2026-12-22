@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth-helpers";
+import { kstTodayYmd } from "@/lib/kst-date";
+import { withHalfDaySync } from "@/lib/half-day-shift-sync";
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -290,7 +292,24 @@ export async function PUT(request: NextRequest) {
       }
     }
 
-    const pattern = await prisma.shiftPattern.update({
+    // 그날 시각이 바뀔 수 있는 수정(schedule·cycleDays·isActive)이면, 이 패턴 배정이 오늘이나 그 뒤에 걸린 직원의
+    // 앞날 반차를 새 기준으로 맞춘다 (lib/half-day-shift-sync). 이름·설명만 바꾸면 대상 없음.
+    // 비활성화하면 그 직원은 다른 배정이나 미배정(09:00~18:00) 기준이 되므로 그것도 맞춰진다.
+    const todayYmd = kstTodayYmd();
+    const affectsTimes = schedule !== undefined || cycleDays !== undefined || isActive !== undefined;
+    const syncEmployeeIds = affectsTimes
+      ? (
+          await prisma.employeeShift.findMany({
+            where: {
+              patternId: Number(id),
+              OR: [{ endDate: null }, { endDate: { gte: new Date(`${todayYmd}T00:00:00.000Z`) } }],
+            },
+            select: { employeeId: true },
+          })
+        ).map((r) => r.employeeId)
+      : [];
+
+    const pattern = await withHalfDaySync(prisma, syncEmployeeIds, () => prisma.shiftPattern.update({
       where: { id: Number(id) },
       data: {
         ...(name !== undefined && { name: name.trim() }),
@@ -301,7 +320,7 @@ export async function PUT(request: NextRequest) {
         ...(schedule !== undefined && { schedule }),
         ...(isActive !== undefined && { isActive: Boolean(isActive) }),
       },
-    });
+    }), todayYmd);
 
     return NextResponse.json({
       id: pattern.id,

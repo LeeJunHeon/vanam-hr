@@ -1,5 +1,6 @@
-// 시프트가 바뀐 뒤 반차 시각 맞추기 (서버 전용) — 본인 시프트 변경(lib/my-shift changeMyShift)과
-// 관리자 배정 추가·수정·삭제(app/api/employee-shifts)가 쓴다.
+// 시프트가 바뀐 뒤 반차 시각 맞추기 (서버 전용) — 본인 시프트 변경(lib/my-shift changeMyShift),
+// 관리자 배정 추가·수정·삭제(app/api/employee-shifts), 시프트 패턴 수정(app/api/shifts PUT),
+// 연구미팅 참여 변경(app/api/employees/research-meeting)이 쓴다.
 //
 // 직원은 반차 시각을 고칠 수 없으므로, 시프트가 바뀌면 오늘 이후의 반차(승인·결재 대기, external_source 가 NULL 또는 'hr')를
 // 새 시프트 기준으로 다시 정한다. DB 컬럼은 따로 두지 않는다:
@@ -112,6 +113,25 @@ export async function captureHalfDayBaselines(
 export interface HalfDaySyncResult {
   changed: { id: number; ymd: string; code: HalfDayCode; from: TimeRange; to: TimeRange }[];
   kept: { id: number; reason: "same" | "edited" | "unavailable" | "conflict" }[];
+}
+
+/**
+ * 직원 여러 명의 기준 시각을 먼저 구한다 → save(변경 저장) → 직원마다 맞춘다.
+ * 한 직원은 한 번만 한다. save 의 예외는 그대로 던지고(저장 실패), 맞춤의 실패는 로그만 남긴다(저장은 성공).
+ * 실제로 달라진 것이 없으면 맞춤이 아무것도 바꾸지 않는다 (바꾸기 전·뒤 기준 시각이 같다).
+ */
+export async function withHalfDaySync<T>(
+  db: Db,
+  employeeIds: readonly number[],
+  save: () => Promise<T>,
+  todayYmd: string = kstTodayYmd()
+): Promise<T> {
+  const ids = [...new Set(employeeIds)];
+  const baselines: (HalfDayBaseline | null)[] = [];
+  for (const id of ids) baselines.push(await captureHalfDayBaselines(db, id, todayYmd));
+  const saved = await save();
+  for (const b of baselines) await syncHalfDaysAfterShiftChange(db, b);
+  return saved;
 }
 
 /** 시프트 저장이 끝난 뒤 — 기준 시각 그대로인 반차만 새 기준 시각으로. 예외를 던지지 않는다 */

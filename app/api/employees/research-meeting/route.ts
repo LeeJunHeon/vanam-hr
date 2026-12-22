@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireSession, isAdminSession } from "@/lib/auth-helpers";
+import { withHalfDaySync } from "@/lib/half-day-shift-sync";
 
 // 연구미팅 참여 여부 토글 (관리자 전용).
 // 기존 /api/employees PUT과 분리 — 참여 지정만 단독으로 다룬다.
+// 참여를 바꾸면 연구미팅일의 기준 시프트가 바뀌므로 그 직원의 앞날 반차를 새 기준으로 맞춘다 (lib/half-day-shift-sync).
 export async function PUT(request: Request) {
   try {
     const sessionR = await requireSession();
@@ -36,10 +38,12 @@ export async function PUT(request: Request) {
       );
     }
 
-    await prisma.employee.update({
-      where: { id: employeeId },
-      data: { attendsResearchMeeting: attends },
-    });
+    await withHalfDaySync(prisma, [employeeId], () =>
+      prisma.employee.update({
+        where: { id: employeeId },
+        data: { attendsResearchMeeting: attends },
+      })
+    );
 
     return NextResponse.json({ ok: true });
   } catch (error) {
