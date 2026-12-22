@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth-helpers";
+// 배정을 추가·수정·삭제하면 그 직원의 오늘 이후 반차 시각을 새 시프트 기준으로 맞춘다 (실패해도 배정 변경은 성공)
+import { captureHalfDayBaselines, syncHalfDaysAfterShiftChange } from "@/lib/half-day-shift-sync";
 
 // YYYY-MM-DD 문자열을 Date로 변환
 function parseDate(s: string | null | undefined): Date | null {
@@ -164,6 +166,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const halfDayBaseline = await captureHalfDayBaselines(prisma, empIdNum);
     const created = await prisma.employeeShift.create({
       data: {
         employeeId: empIdNum,
@@ -172,6 +175,7 @@ export async function POST(request: NextRequest) {
         endDate: endDateDate,
       },
     });
+    await syncHalfDaysAfterShiftChange(prisma, halfDayBaseline);
 
     return NextResponse.json(
       {
@@ -274,6 +278,7 @@ export async function PUT(request: NextRequest) {
       }
     }
 
+    const halfDayBaseline = await captureHalfDayBaselines(prisma, before.employeeId);
     const updated = await prisma.employeeShift.update({
       where: { id: Number(id) },
       data: {
@@ -282,6 +287,7 @@ export async function PUT(request: NextRequest) {
         ...(endDateUpdate !== undefined && { endDate: endDateUpdate }),
       },
     });
+    await syncHalfDaysAfterShiftChange(prisma, halfDayBaseline);
 
     return NextResponse.json({
       id: updated.id,
@@ -321,7 +327,9 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
+    const halfDayBaseline = await captureHalfDayBaselines(prisma, target.employeeId);
     await prisma.employeeShift.delete({ where: { id: Number(id) } });
+    await syncHalfDaysAfterShiftChange(prisma, halfDayBaseline);
 
     return NextResponse.json({ message: "시프트 배정이 삭제되었습니다." });
   } catch (error) {

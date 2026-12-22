@@ -4,7 +4,7 @@ import { requireSession, isAdminSession, canViewEmployee } from "@/lib/auth-help
 import { loadHalfDayInfo } from "@/lib/half-day-info";
 
 // GET /api/my-shift/half-day?date=YYYY-MM-DD[&employeeId=N]
-// 그날 시프트·반차 경계·반차 기본 시각(lib/half-day-info). 기본은 세션 본인.
+// 그날 시프트·점심·반차 시각(lib/half-day-info — 신청 때 서버가 쓰는 값과 같다). 기본은 세션 본인.
 // employeeId 는 관리자만 — 볼 수 있는 직원(canViewEmployee: 전체 권한 또는 본인 부서)일 때만(관리자 반차 시각 수정 안내용).
 export async function GET(request: Request) {
   try {
@@ -45,6 +45,6 @@ export async function GET(request: Request) {
     return NextResponse.json(await loadHalfDayInfo(prisma, employeeId, date));
   } catch (error) {
     console.error("GET /api/my-shift/half-day error:", error);
-    return NextResponse.json({ error: "반차 기본 시각 조회 실패" }, { status: 500 });
+    return NextResponse.json({ error: "반차 시각 조회 실패" }, { status: 500 });
   }
 }

@@ -10,7 +10,7 @@ import { halfDayHint, type HalfDayInfo } from "@/lib/half-day";
 // 저장: PUT /api/attendance-requests?id=N { action: "retime", correctedCheckIn: "HH:MM", correctedCheckOut: "HH:MM" }
 //   → 서버가 근태 재계산 표시·구글 캘린더 시각 수정·신청자 알림까지 한다(lib/attendance-request-retime).
 // 시각이 같아도 저장하면 캘린더만 다시 맞춘다("캘린더 다시 반영").
-// 안내: 그 직원 그날 시프트·반차 경계 — GET /api/my-shift/half-day?employeeId=&date=
+// 안내: 그 직원 그날 시프트와 새 기준 반차 시각(lib/half-day) — GET /api/my-shift/half-day?employeeId=&date=
 
 export interface RetimeTarget {
   id: number;

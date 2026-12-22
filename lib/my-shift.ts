@@ -3,12 +3,14 @@
 // 오늘의 시작 시각은 근태 판정과 같은 값: 현재 시프트는 lib/attendance-correction loadShiftTimes,
 // 새 패턴은 resolveShiftPoint(오늘 시작 가정) + isWorkPoint + 연구미팅 대체(researchMeetingTimesOn, loadShiftTimes 와 공용).
 // 배정 정리는 planMyShiftChange(순수 함수) — changeMyShift 가 트랜잭션 안에서 적용하고 결과를 다시 확인한다.
+// 저장 뒤에는 오늘 이후 반차 시각을 새 시프트 기준으로 맞춘다(lib/half-day-shift-sync — 실패해도 시프트 변경은 성공).
 import { prisma } from "@/lib/prisma";
 import { kstHHMM, kstTodayYmd } from "@/lib/kst-date";
 import { isWorkPoint, resolveShiftPoint } from "@/lib/shift-schedule";
 import { loadShiftTimes, researchMeetingTimesOn } from "@/lib/attendance-correction";
 import { getHolidaySet } from "@/lib/annual-leave";
 import { assignmentOn, loadShiftAssignments } from "@/lib/employee-shift";
+import { captureHalfDayBaselines, syncHalfDaysAfterShiftChange } from "@/lib/half-day-shift-sync";
 import {
   loadResearchMeetingPolicy,
   nextResearchMeetingDay,
@@ -314,6 +316,9 @@ export async function changeMyShift(
   const decided = decideFor(ctx, newTodayStartHHMM);
   const E = decided.effectiveYmd;
 
+  // 반차 시각 맞춤용 — 바꾸기 전 기준 시각 (lib/half-day-shift-sync, 실패해도 시프트 변경은 계속)
+  const halfDayBaseline = await captureHalfDayBaselines(db, employeeId, ctx.todayYmd);
+
   // 3. employee_shifts 갱신 — 계획 적용 후 E 날짜 배정을 판정과 같은 규칙으로 다시 읽어 확인(아니면 롤백)
   let outcome: "same" | "changed";
   try {
@@ -353,6 +358,8 @@ export async function changeMyShift(
   if (outcome === "same") {
     return { ok: false, status: 400, error: `이미 '${pattern.name}' 시프트를 사용 중입니다.` };
   }
+  // 4. 시프트 저장 뒤 — 오늘 이후 반차 시각을 새 시프트 기준으로 (예외를 던지지 않는다)
+  await syncHalfDaysAfterShiftChange(db, halfDayBaseline);
   return {
     ok: true,
     patternName: pattern.name,

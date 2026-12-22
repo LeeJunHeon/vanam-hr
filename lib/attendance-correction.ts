@@ -104,7 +104,7 @@ export async function researchMeetingTimesOn(
   return null;
 }
 
-// 직원·날짜의 판정용 시프트 시각(HH:MM) — 정정 계산·반차 기본 시각(lib/half-day-info)이 같이 쓴다.
+// 직원·날짜의 판정용 시프트 시각(HH:MM) — 정정 계산·반차 시각(lib/half-day-info)이 같이 쓴다.
 // 조회는 lib/employee-shift loadShiftPointOn(aggregator get_employee_shift 와 같은 배정 선택).
 // 연구미팅 대체는 aggregator get_employee_shift 와 같다: 참여 직원 + 미팅일 + 근무일 point 일 때만
 // 시작·종료를 정책 시간으로 바꾼다(휴무·미배정은 그대로).
@@ -119,8 +119,6 @@ export async function loadShiftTimes(
   isWorkPoint: boolean;
   shiftStartHHMM: string | null;
   shiftEndHHMM: string | null;
-  /** 배정 패턴의 반차 경계(시작 후 분), 없으면 null */
-  patternHalfDaySplitMinutes: number | null;
 }> {
   const workDateStr = workDate.toISOString().split("T")[0];
   const found = await loadShiftPointOn(db, employeeId, workDate);
@@ -149,7 +147,6 @@ export async function loadShiftTimes(
     isWorkPoint: work,
     shiftStartHHMM,
     shiftEndHHMM,
-    patternHalfDaySplitMinutes: found?.assignment.half_day_split_minutes ?? null,
   };
 }
 

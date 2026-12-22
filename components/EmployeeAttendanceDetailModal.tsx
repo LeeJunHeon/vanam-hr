@@ -33,6 +33,7 @@ import ExcelButton from "@/components/ExcelButton";
 import { renderTimeCell } from "@/components/AttendanceTimeCell";
 import AttendanceExportModal from "@/components/AttendanceExportModal";
 import RequestRetimeModal, { type RetimeTarget } from "@/components/RequestRetimeModal";
+import { upcomingHalfDays } from "@/lib/half-day";
 import { isLeaveCategoryType } from "@/lib/category-kind";
 
 // 직원 카드 클릭 시 열리는 최근 30일 출퇴근 상세 모달.
@@ -40,11 +41,13 @@ import { isLeaveCategoryType } from "@/lib/category-kind";
 // (overview API는 이미 employeeId 필터 + 권한 체크를 지원하므로 호출만 다르게 함)
 // 반차 시각 수정: 그날 승인된 hr 출처 시간형 휴가가 있으면 날짜 줄에 "반차 시각 수정" 버튼(관리자 화면 전용 모달).
 //   신청 목록은 기존 GET /api/attendance-requests?employeeId=&from=&to= (관리자 조회), 저장은 RequestRetimeModal.
+// 예정된 반차: 신청 목록만 90일 뒤까지 더 불러와(출퇴근 표 기간은 그대로) 내일 이후의 수정할 수 있는 반차를 통계 카드 아래에.
 
 // 그날 승인된 hr(또는 출처 없음) 하루짜리 시간형 휴가 — 서버 retime 대상 조건(lib/attendance-request-retime)과 같다
 const RETIME_STATUSES = ["approved", "auto_approved", "auto_delegated"];
 interface RequestListItem {
   id: number;
+  categoryCode?: string | null;
   categoryName: string;
   categoryType: string | null;
   startDate: string;
@@ -54,20 +57,27 @@ interface RequestListItem {
   status: string;
   externalSource: string | null;
 }
+/** 서버 retime 대상 조건과 같은지 */
+function isRetimeEligible(r: RequestListItem): boolean {
+  if (!RETIME_STATUSES.includes(r.status)) return false;
+  if (r.externalSource && r.externalSource !== "hr") return false;
+  if (!isLeaveCategoryType(r.categoryType)) return false;
+  return !!r.correctedCheckIn && !!r.correctedCheckOut && r.startDate === r.endDate;
+}
+function toRetimeTarget(r: RequestListItem): RetimeTarget {
+  return {
+    id: r.id,
+    categoryName: r.categoryName,
+    date: r.startDate,
+    correctedCheckIn: r.correctedCheckIn!,
+    correctedCheckOut: r.correctedCheckOut!,
+  };
+}
 function retimeTargetsByDate(list: RequestListItem[]): Map<string, RetimeTarget[]> {
   const m = new Map<string, RetimeTarget[]>();
   for (const r of list) {
-    if (!RETIME_STATUSES.includes(r.status)) continue;
-    if (r.externalSource && r.externalSource !== "hr") continue;
-    if (!isLeaveCategoryType(r.categoryType)) continue;
-    if (!r.correctedCheckIn || !r.correctedCheckOut || r.startDate !== r.endDate) continue;
-    const t: RetimeTarget = {
-      id: r.id,
-      categoryName: r.categoryName,
-      date: r.startDate,
-      correctedCheckIn: r.correctedCheckIn,
-      correctedCheckOut: r.correctedCheckOut,
-    };
+    if (!isRetimeEligible(r)) continue;
+    const t = toRetimeTarget(r);
     const list2 = m.get(r.startDate);
     if (list2) list2.push(t);
     else m.set(r.startDate, [t]);
@@ -290,6 +300,8 @@ export default function EmployeeAttendanceDetailModal({
   // 날짜 → 시각 수정 가능한 휴가 신청
   const [retimeTargets, setRetimeTargets] = useState<Map<string, RetimeTarget[]>>(new Map());
   const [retimeTarget, setRetimeTarget] = useState<RetimeTarget | null>(null);
+  // 내일 이후의 수정할 수 있는 반차 (예정된 반차)
+  const [upcoming, setUpcoming] = useState<RequestListItem[]>([]);
   const [toast, setToast] = useState("");
   const showToast = (msg: string) => {
     setToast(msg);
@@ -312,6 +324,12 @@ export default function EmployeeAttendanceDetailModal({
     past.setDate(past.getDate() - 29);
     return { startDate: ymdFromDate(past), endDate: end };
   }, []);
+  // 신청 목록만 90일 뒤까지 (예정된 반차용 — 출퇴근 표 기간은 그대로)
+  const requestsTo = useMemo(() => {
+    const d = new Date(`${endDate}T00:00:00.000Z`);
+    d.setUTCDate(d.getUTCDate() + 90);
+    return d.toISOString().slice(0, 10);
+  }, [endDate]);
 
   // 데이터 fetch
   const fetchDetail = useCallback(async () => {
@@ -323,14 +341,16 @@ export default function EmployeeAttendanceDetailModal({
         startDate,
         endDate,
       });
-      const reqParams = new URLSearchParams({ employeeId: String(employeeId), from: startDate, to: endDate });
+      const reqParams = new URLSearchParams({ employeeId: String(employeeId), from: startDate, to: requestsTo });
       const [res, reqRes] = await Promise.all([
         fetch(`/api/attendance/overview?${params}`),
         fetch(`/api/attendance-requests?${reqParams}`).catch(() => null),
       ]);
       // 신청 목록은 수정 버튼용 — 실패해도 상세는 그대로 보여준다
       const reqList: RequestListItem[] = reqRes?.ok ? await reqRes.json().catch(() => []) : [];
-      setRetimeTargets(retimeTargetsByDate(Array.isArray(reqList) ? reqList : []));
+      const list = Array.isArray(reqList) ? reqList : [];
+      setRetimeTargets(retimeTargetsByDate(list));
+      setUpcoming(upcomingHalfDays(list.filter(isRetimeEligible), endDate));
       if (!res.ok) {
         const j = await res.json().catch(() => null);
         setError(j?.error || `조회 실패 (${res.status})`);
@@ -345,7 +365,7 @@ export default function EmployeeAttendanceDetailModal({
     } finally {
       setLoading(false);
     }
-  }, [employeeId, startDate, endDate]);
+  }, [employeeId, startDate, endDate, requestsTo]);
 
   useEffect(() => {
     fetchDetail();
@@ -496,6 +516,33 @@ export default function EmployeeAttendanceDetailModal({
                   </p>
                 </div>
               </div>
+
+              {/* 예정된 반차 — 내일 이후의 수정할 수 있는 반차 (없으면 그리지 않음) */}
+              {upcoming.length > 0 && (
+                <div className="border border-gray-100 rounded-xl">
+                  <p className="px-4 py-2.5 text-xs font-semibold text-gray-500 border-b border-gray-100">
+                    예정된 반차 <span className="text-gray-400 font-normal">· {upcoming.length}건</span>
+                  </p>
+                  <ul className="divide-y divide-gray-50">
+                    {upcoming.map((r) => (
+                      <li key={r.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                        <span className="font-mono text-gray-900">{formatDateLabel(r.startDate)}</span>
+                        <span className="text-gray-700">{r.categoryName}</span>
+                        <span className="font-mono text-gray-500">
+                          {formatTime(r.correctedCheckIn)}~{formatTime(r.correctedCheckOut)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setRetimeTarget(toRetimeTarget(r))}
+                          className="ml-auto inline-flex items-center px-2 py-1 text-[11px] font-medium text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 whitespace-nowrap"
+                        >
+                          반차 시각 수정
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {sortedRows.length === 0 ? (
                 <div className="px-4 py-10 text-center text-sm text-gray-400">

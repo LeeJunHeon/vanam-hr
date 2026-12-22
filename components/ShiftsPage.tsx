@@ -2,14 +2,13 @@
 
 import { useState, useEffect, useCallback } from "react";
 import {
-  DEFAULT_HALF_DAY_SPLIT_MINUTES,
-  HALF_DAY_SPLIT_POLICY_KEY,
-  HALF_DAY_SPLIT_STEP,
-  formatSplit,
+  DEFAULT_LUNCH,
+  LUNCH_END_KEY,
+  LUNCH_START_KEY,
   halfDayTimes,
-  parseSplitMinutes,
+  parseLunch,
   representativeShift,
-  validatePatternSplit,
+  type LunchBreak,
 } from "@/lib/half-day";
 import {
   Search,
@@ -44,8 +43,6 @@ interface ShiftPattern {
   cycleDays: number;
   schedule: SchedulePoint[];
   isActive: boolean;
-  /** 반차 경계(시작 후 분). null 이면 정책 기본값 */
-  halfDaySplitMinutes: number | null;
 }
 
 interface TypeLookup {
@@ -61,8 +58,6 @@ const EMPTY_FORM = {
   description: "",
   cycleDays: 7,
   schedule: [] as SchedulePoint[],
-  /** 반차 경계(시작 후 시간, 30분 단위) — 빈칸이면 정책 기본값 */
-  halfDaySplitHours: "",
 };
 
 // type별 미리보기 색상
@@ -85,25 +80,15 @@ const TYPE_LABEL_CLASS: Record<string, string> = {
 const getTypeLabelClass = (code: string): string =>
   TYPE_LABEL_CLASS[code] || "bg-gray-600 text-white";
 
-// 반차 경계 입력(시간, 30분 단위) → 분. 빈칸이면 null(정책 기본값), 형식이 틀리면 null
-function splitHoursToMinutes(hours: string): number | null {
-  const h = Number(hours.trim());
-  if (!hours.trim() || !Number.isFinite(h) || h <= 0) return null;
-  const m = Math.round(h * 60);
-  return m % HALF_DAY_SPLIT_STEP === 0 ? m : null;
-}
-
-// 그 패턴의 대표 근무일 기준 예시 — "오전반차 07:00~12:00 / 오후반차 12:00~17:00" (lib/half-day 와 같은 계산)
-function halfDayExample(schedule: SchedulePoint[], hours: string, policySplit: number): string {
+// 그 패턴의 대표 근무일 기준 반차 시각 예시 (읽기 전용) — lib/half-day 와 같은 계산(점심 뺀 근무시간의 절반)
+function halfDayExample(schedule: SchedulePoint[], lunch: LunchBreak): string {
   const rep = representativeShift(
     schedule.map((sp) => ({ ...sp, end: sp.end ? normalizeTimeForDb(sp.end) : sp.end }))
   );
   if (!rep) return "근무일이 있어야 예시를 보여줄 수 있습니다";
-  const own = splitHoursToMinutes(hours);
-  if (hours.trim() && own === null) return "30분 단위로 입력하세요 (예: 4, 4.5)";
-  const t = halfDayTimes(rep.start, rep.end, own ?? policySplit);
-  if (!t) return `대표 근무일 ${rep.start}~${rep.end} — 자정을 넘는 시프트는 반차 시각을 자동으로 채우지 않습니다`;
-  return `${own ? "" : `기본값 사용(${formatSplit(policySplit)}) · `}오전반차 ${t.HALF_AM.in}~${t.HALF_AM.out} / 오후반차 ${t.HALF_PM.in}~${t.HALF_PM.out} (대표 근무일 ${rep.start}~${rep.end})`;
+  const t = halfDayTimes(rep.start, rep.end, lunch);
+  if (!t) return `대표 근무일 ${rep.start}~${rep.end} — 자정을 넘는 시프트는 반차를 신청할 수 없습니다`;
+  return `오전반차 ${t.HALF_AM.in}~${t.HALF_AM.out} / 오후반차 ${t.HALF_PM.in}~${t.HALF_PM.out} (대표 근무일 ${rep.start}~${rep.end}, 점심 ${lunch.start}~${lunch.end} 제외)`;
 }
 
 export default function ShiftsPage() {
@@ -125,14 +110,15 @@ export default function ShiftsPage() {
     setTimeout(() => setToast(""), 2500);
   };
 
-  // 반차 경계 정책 기본값(half_day_split_minutes) — 패턴 값을 비웠을 때 예시에 쓴다
-  const [policySplit, setPolicySplit] = useState(DEFAULT_HALF_DAY_SPLIT_MINUTES);
+  // 점심(정책 lunch_start / lunch_end) — 반차 시각 예시에 쓴다. 못 읽으면 12:00~13:00
+  const [lunch, setLunch] = useState<LunchBreak>(DEFAULT_LUNCH);
   useEffect(() => {
-    fetch(`/api/policies?search=${HALF_DAY_SPLIT_POLICY_KEY}`)
+    fetch("/api/policies?search=lunch")
       .then((r) => (r.ok ? r.json() : []))
       .then((rows: { key: string; value: string }[]) => {
-        const v = parseSplitMinutes(rows.find((r) => r.key === HALF_DAY_SPLIT_POLICY_KEY)?.value);
-        if (v) setPolicySplit(v);
+        if (!Array.isArray(rows)) return;
+        const v = (k: string) => rows.find((r) => r.key === k)?.value;
+        setLunch(parseLunch(v(LUNCH_START_KEY), v(LUNCH_END_KEY)));
       })
       .catch(() => {});
   }, []);
@@ -203,7 +189,6 @@ export default function ShiftsPage() {
       description: "",
       cycleDays,
       schedule,
-      halfDaySplitHours: "",
     });
     setFormError("");
     setShowForm(true);
@@ -223,7 +208,6 @@ export default function ShiftsPage() {
           ...sp,
           end: sp.end ? denormalizeTimeForDisplay(sp.end) : sp.end,
         })),
-      halfDaySplitHours: p.halfDaySplitMinutes ? String(p.halfDaySplitMinutes / 60) : "",
     });
     setFormError("");
     setShowForm(true);
@@ -328,15 +312,6 @@ export default function ShiftsPage() {
         return `${i + 1}일째 종료 시간이 HH:MM 형식이 아닙니다.`;
       }
     }
-    if (form.halfDaySplitHours.trim()) {
-      const m = splitHoursToMinutes(form.halfDaySplitHours);
-      if (m === null) return "오전반차 시간은 30분 단위 시간으로 입력하세요. 예: 4, 4.5";
-      const splitErr = validatePatternSplit(
-        m,
-        form.schedule.map((sp) => ({ ...sp, end: sp.end ? normalizeTimeForDb(sp.end) : sp.end }))
-      );
-      if (splitErr) return splitErr;
-    }
     return null;
   };
 
@@ -367,7 +342,6 @@ export default function ShiftsPage() {
         description: form.description.trim() || null,
         cycleDays: form.cycleDays,
         schedule: normalizedSchedule,
-        halfDaySplitMinutes: splitHoursToMinutes(form.halfDaySplitHours),
       };
 
       const res = await fetch(url, {
@@ -542,26 +516,13 @@ export default function ShiftsPage() {
             </div>
 
             <div className="sm:col-span-3">
-              <label className="block text-xs font-semibold text-blue-700 mb-1">
-                오전반차 시간
-              </label>
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={0.5}
-                    step={0.5}
-                    value={form.halfDaySplitHours}
-                    onChange={(e) => setForm((f) => ({ ...f, halfDaySplitHours: e.target.value }))}
-                    placeholder={String(policySplit / 60)}
-                    className="w-28 px-3 py-2.5 border border-blue-200 rounded-xl text-sm bg-white outline-none focus:ring-2 focus:ring-blue-400"
-                  />
-                  <span className="text-xs text-gray-500 whitespace-nowrap">시간</span>
-                </div>
-                <p className="text-xs text-gray-500">
-                  {halfDayExample(form.schedule, form.halfDaySplitHours, policySplit)}
-                </p>
-              </div>
+              <p className="block text-xs font-semibold text-blue-700 mb-1">반차 시각</p>
+              <p className="text-xs text-gray-500">
+                {halfDayExample(form.schedule, lunch)}
+                <span className="block text-gray-400 mt-0.5">
+                  날마다 그날 시프트에서 자동으로 정해집니다 (점심을 뺀 근무시간의 절반).
+                </span>
+              </p>
             </div>
           </div>
 
@@ -775,9 +736,6 @@ export default function ShiftsPage() {
                           <Clock size={14} className="text-gray-400" />
                           {p.name}
                         </div>
-                        <p className="text-[11px] font-normal text-gray-400 mt-0.5">
-                          오전반차 시간 {p.halfDaySplitMinutes ? formatSplit(p.halfDaySplitMinutes) : `기본값(${formatSplit(policySplit)})`}
-                        </p>
                       </td>
                       <td className="px-5 py-3 text-sm text-gray-500 max-w-xs">
                         {p.description ? (
@@ -886,7 +844,6 @@ export default function ShiftsPage() {
                   </div>
                   <p className="text-xs text-gray-400">
                     {p.cycleDays}일 사이클
-                    {` · 오전반차 시간 ${p.halfDaySplitMinutes ? formatSplit(p.halfDaySplitMinutes) : `기본값(${formatSplit(policySplit)})`}`}
                     {p.description && ` · ${p.description}`}
                   </p>
                   <div className="flex flex-wrap items-center gap-1">

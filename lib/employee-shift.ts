@@ -1,6 +1,6 @@
 // 직원·날짜 → 시프트 배정·포인트 조회 (서버 전용). 이 조회는 여기 한 곳에만 둔다.
 // 쓰는 곳: lib/attendance-correction loadShiftTimes(정정·판정 시프트), lib/annual-leave loadWorkDayChecker(연차 근무일),
-//          lib/half-day-info(반차 기본 시각).
+//          lib/half-day-info(반차 시각).
 // 배정 선택 규칙(aggregator get_employee_shift 와 같다): 그 날을 덮는 배정(start_date ≤ 날짜 ≤ end_date 또는 end_date 없음)
 // 중 패턴이 활성인 것, start_date 가 가장 늦은 것. 포인트 계산은 lib/shift-schedule resolveShiftPoint.
 import type { Prisma } from "@/app/generated/prisma/client";
@@ -16,8 +16,6 @@ export type ShiftAssignmentRow = {
   end_date: Date | null;
   cycle_days: number;
   schedule: unknown;
-  /** 패턴별 반차 경계(시작 후 분). null 이면 정책 기본값 */
-  half_day_split_minutes: number | null;
 };
 
 /** 직원별 배정 목록 (기간과 겹치는 것, start_date 늦은 순) */
@@ -30,7 +28,7 @@ export async function loadShiftAssignments(
   const byEmployee = new Map<number, ShiftAssignmentRow[]>();
   if (employeeIds.length === 0) return byEmployee;
   const rows = await db.$queryRaw<ShiftAssignmentRow[]>`
-    SELECT es.employee_id, es.pattern_id, es.start_date, es.end_date, sp.cycle_days, sp.schedule, sp.half_day_split_minutes
+    SELECT es.employee_id, es.pattern_id, es.start_date, es.end_date, sp.cycle_days, sp.schedule
     FROM hr.employee_shifts es
     JOIN hr.shift_patterns sp ON sp.id = es.pattern_id
     WHERE es.employee_id = ANY(${employeeIds}::int[])

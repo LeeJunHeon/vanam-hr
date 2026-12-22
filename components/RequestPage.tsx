@@ -25,8 +25,10 @@ import DatePicker from "@/components/DatePicker";
 import TimePicker from "@/components/TimePicker";
 import { todayYmd } from "@/lib/dateUtils";
 import {
+  HALF_DAY_AUTO_NOTE,
   HALF_DAY_INFO_FAILED_MSG,
   halfDayHint,
+  halfDayUnavailableText,
   isHalfDayCode,
   requestTimeInputError,
   type HalfDayCode,
@@ -165,8 +167,9 @@ const CATEGORIES_WITHOUT_TIME = new Set(["ANNUAL"]);
 // 휴가/근태 신청 탭에서 숨길 카테고리(출장/외근은 "출장/외근 관리" 탭에서 생성). 재택(REMOTE_WORK)은 유지.
 const HIDDEN_REQUEST_CATEGORY_CODES = new Set(["EXTERNAL_WORK", "BUSINESS_TRIP"]);
 
-// 반차 시간 기본값은 그날 내 시프트·반차 경계로 채운다 (GET /api/my-shift/half-day, 계산은 lib/half-day).
-// 시프트 미배정이면 lib/half-day HALF_DAY_FALLBACK(예전 고정값), 휴무일·공휴일·자정 넘는 시프트는 빈칸.
+// 반차 시각은 그날 시프트에서 서버가 정한다(lib/half-day, 직원은 고칠 수 없음). 화면은 GET /api/my-shift/half-day 로
+// 계산된 값을 보여 주기만 하고 시각은 보내지 않는다. 계산할 수 없는 날(휴무일·공휴일·자정 넘는 시프트)은 신청을 막고,
+// 시프트 정보를 못 불러오면 막지 않는다(서버가 계산).
 
 // 카테고리 코드별 시간 입력 정책 헬퍼
 function categoryAllowsTimeInput(code: string | undefined | null): boolean {
@@ -227,11 +230,7 @@ export default function RequestPage() {
   // 카테고리가 이전에 자동채움된 값과 다를 때만 캘린더/제목/설명/반차시간 기본값 제안.
   // 사용자가 캘린더를 직접 바꾸거나 시간을 직접 수정한 후에는 자동값으로 되돌아가지 않음.
   const lastAutoFilledCategoryRef = useRef<string | null>(null);
-  // 반차 시각 자동 채움 — 마지막으로 자동으로 넣은 시각. 폼 시각이 이 값과 다르면 사용자가 고친 것 → 더 채우지 않음(null).
-  // 반차 카테고리를 새로 고를 때 다시 켜진다. 시작 날짜를 바꾸면(고치지 않았다면) 그날 시프트로 다시 채운다.
-  const autoHalfDayTimesRef = useRef<{ in: string; out: string } | null>(null);
-  // 그날 내 시프트·반차 기본 시각 (반차 카테고리일 때만)
-  // 그날 내 시프트·반차 기본 시각 조회 결과 (반차 카테고리일 때만). info null = 조회 실패
+  // 그날 내 시프트·반차 시각 조회 결과 (반차 카테고리일 때만). info null = 조회 실패
   const [halfDayFetch, setHalfDayFetch] = useState<{ date: string; info: HalfDayInfo | null } | null>(null);
 
   const [showForm, setShowForm] = useState(false);
@@ -414,9 +413,8 @@ export default function RequestPage() {
     ].filter(Boolean);
     const autoDesc = lines.join("\n");
 
-    // ── 3) 반차 시간 — 여기서는 비워 두고, 그날 시프트 기준 값은 아래 반차 자동 채움 effect 가 넣는다
+    // ── 3) 반차 시간 — 입력하지 않는다(그날 시프트 기준으로 서버가 정한다)
     const isHalfDay = isHalfDayCode(cat.code);
-    autoHalfDayTimesRef.current = isHalfDay ? { in: "", out: "" } : null;
 
     setForm((f) => {
       const next = { ...f };
@@ -431,7 +429,7 @@ export default function RequestPage() {
         autoDesc,
         extractMemoNotes(f.calendarEventDescription)
       );
-      // 시간: 반차면 비움(곧 그날 시프트 기준으로 채움), 연차(시간불가)면 클리어, 그 외는 사용자 입력 유지
+      // 시간: 반차면 비움(서버가 정한다), 연차(시간불가)면 클리어, 그 외는 사용자 입력 유지
       if (isHalfDay) {
         next.correctedCheckIn = "";
         next.correctedCheckOut = "";
@@ -472,7 +470,7 @@ export default function RequestPage() {
     [categories, form.categoryId]
   );
 
-  // 반차면 그날 내 시프트·반차 기본 시각 조회 (수정 모드에서도 안내 문구용으로 조회)
+  // 반차면 그날 내 시프트·반차 시각 조회 (새 신청·수정 모두 계산된 값을 보여 준다)
   const halfDayCode = isHalfDayCode(selectedCategory?.code) ? selectedCategory!.code : null;
   useEffect(() => {
     if (!showForm || !halfDayCode || !form.startDate) return;
@@ -495,23 +493,13 @@ export default function RequestPage() {
     halfDayCode && halfDayFetch?.date === form.startDate ? halfDayFetch : undefined;
   const halfDayInfoForDate = halfDayFetchForDate?.info ?? null;
 
-  // 반차 자동 채움 — 카테고리를 새로 고르거나 시작 날짜를 바꾸면 그날 시프트 기준 시각으로.
-  // 기존 가드 유지: 수정 모드 skip, 사용자가 시간을 직접 고친 뒤에는 덮어쓰지 않음.
-  useEffect(() => {
-    if (!showForm || editTarget || !halfDayCode) return;
-    const auto = autoHalfDayTimesRef.current;
-    if (!auto) return;
-    if (form.correctedCheckIn !== auto.in || form.correctedCheckOut !== auto.out) {
-      autoHalfDayTimesRef.current = null; // 사용자가 고침
-      return;
-    }
-    if (!halfDayInfoForDate) return; // 그날 정보 받기 전
-    const d = halfDayInfoForDate.defaults;
-    const target = d.kind === "none" ? { in: "", out: "" } : d.times[halfDayCode as HalfDayCode];
-    if (target.in === auto.in && target.out === auto.out) return;
-    autoHalfDayTimesRef.current = target;
-    setForm((f) => ({ ...f, correctedCheckIn: target.in, correctedCheckOut: target.out }));
-  }, [showForm, editTarget, halfDayCode, halfDayInfoForDate, form.correctedCheckIn, form.correctedCheckOut]);
+  // 반차 — 계산된 시각 / 계산할 수 없는 이유(있으면 신청을 막는다). 조회 실패(null)는 막지 않는다
+  const halfDayTimesForDate =
+    halfDayCode && halfDayInfoForDate && halfDayInfoForDate.defaults.kind !== "none"
+      ? halfDayInfoForDate.defaults.times[halfDayCode as HalfDayCode]
+      : null;
+  const halfDayBlockedReason = halfDayInfoForDate ? halfDayUnavailableText(halfDayInfoForDate) : null;
+  const halfDayBlocked = !!halfDayCode && !!halfDayBlockedReason;
 
   // 연차 차감 미리보기 — 항목/기간 변경 시 debounce로 서버 조회 (서버 초과 차단과 동일 계산)
   useEffect(() => {
@@ -695,7 +683,11 @@ export default function RequestPage() {
       selectedCategory &&
       categoryAllowsTimeInput(selectedCategory.code)
     ) {
-      // 반차는 두 시각 필수, 그 밖에는 둘 다 비우면 종일·한쪽만은 차단 (lib/half-day requestTimeInputError)
+      // 반차는 시각을 받지 않는다(계산할 수 없는 날은 막는다). 그 밖에는 둘 다 비우면 종일·한쪽만은 차단
+      if (halfDayBlocked) {
+        setFormError(`이 날은 반차를 신청할 수 없습니다 — ${halfDayBlockedReason}`);
+        return;
+      }
       const timeErr = requestTimeInputError(
         selectedCategory.code,
         form.correctedCheckIn,
@@ -747,6 +739,8 @@ export default function RequestPage() {
         payload.correctedCheckOut = needOut && form.correctedCheckOut
           ? `${form.startDate}T${form.correctedCheckOut}:00`
           : null;
+      } else if (isHalfDayCode(selectedCategory?.code)) {
+        // 반차 — 시각을 보내지 않는다. 서버가 그날 시프트 기준으로 정한다(새 신청·수정 모두)
       } else if (categoryAllowsTimeInput(selectedCategory?.code)) {
         // Phase 6-2F: 연차 외 카테고리는 시간 입력 옵션 (비우면 종일, 채우면 다일 가능)
         // 시작 시간 → startDate에 붙임, 종료 시간 → endDate에 붙임 (다일 일정 지원)
@@ -1177,16 +1171,41 @@ export default function RequestPage() {
                     </div>
                   )}
 
+                  {/* 반차 — 시각은 그날 시프트에서 자동으로 정해진 값만 보여 준다 (입력 없음) */}
+                  {halfDayCode && (
+                    <div className="space-y-2">
+                      <p className="block text-xs font-semibold text-blue-700">시간</p>
+                      <div
+                        className={`px-3 py-2.5 rounded-xl border text-sm ${
+                          halfDayBlocked ? "bg-rose-50 border-rose-200 text-rose-700" : "bg-gray-50 border-gray-200 text-gray-900"
+                        }`}
+                      >
+                        {halfDayFetchForDate === undefined ? (
+                          <span className="text-gray-400">내 시프트 확인 중...</span>
+                        ) : halfDayTimesForDate ? (
+                          <span className="font-mono font-semibold">
+                            {form.startDate} {halfDayTimesForDate.in} ~ {halfDayTimesForDate.out}
+                          </span>
+                        ) : halfDayBlocked ? (
+                          <span>이 날은 반차를 신청할 수 없습니다 — {halfDayBlockedReason}</span>
+                        ) : (
+                          <span className="text-orange-500">{HALF_DAY_INFO_FAILED_MSG}</span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-gray-500">
+                        ⓘ {HALF_DAY_AUTO_NOTE}
+                        {halfDayInfoForDate && halfDayTimesForDate && (
+                          <span className="block text-gray-400">{halfDayHint(halfDayInfoForDate)}</span>
+                        )}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Phase 6-2F: 시간 입력 (연차 제외 카테고리만) */}
-                  {categoryAllowsTimeInput(selectedCategory?.code) && (
+                  {categoryAllowsTimeInput(selectedCategory?.code) && !halfDayCode && (
                     <div className="space-y-2">
                       <label className="block text-xs font-semibold text-blue-700">
-                        시간{" "}
-                        {halfDayCode ? (
-                          <span className="text-rose-500">*</span>
-                        ) : (
-                          <span className="text-gray-400">(선택)</span>
-                        )}
+                        시간 <span className="text-gray-400">(선택)</span>
                       </label>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
@@ -1211,21 +1230,6 @@ export default function RequestPage() {
                         </div>
                       </div>
 
-                      {/* 반차 — 그날 내 시프트·반차 경계 안내 (조회 실패도 알린다) */}
-                      {halfDayCode && (
-                        <p
-                          className={`text-[11px] ${
-                            halfDayFetchForDate && !halfDayInfoForDate ? "text-orange-500" : "text-gray-400"
-                          }`}
-                        >
-                          {halfDayFetchForDate === undefined
-                            ? "내 시프트 확인 중..."
-                            : halfDayInfoForDate
-                              ? halfDayHint(halfDayInfoForDate)
-                              : HALF_DAY_INFO_FAILED_MSG}
-                        </p>
-                      )}
-
                       {/* 미리보기 */}
                       <div className="bg-blue-50 border border-blue-100 text-blue-800 px-3 py-2 rounded-lg text-xs">
                         <p className="font-semibold mb-1">📅 등록될 일정</p>
@@ -1238,11 +1242,7 @@ export default function RequestPage() {
                                 <span className="font-mono">{form.endDate}</span>
                               </>
                             )}{" "}
-                            {halfDayCode ? (
-                              <span className="font-medium text-rose-600">시각 입력 필요</span>
-                            ) : (
-                              <span className="font-medium">종일</span>
-                            )}
+                            <span className="font-medium">종일</span>
                           </p>
                         ) : (
                           <p>
@@ -1260,9 +1260,7 @@ export default function RequestPage() {
                       </div>
 
                       <p className="text-[11px] text-gray-500">
-                        {halfDayCode
-                          ? "ⓘ 반차는 시작·종료 시각을 모두 입력해야 합니다."
-                          : "ⓘ 시간을 입력하지 않으면 종일 일정으로 등록됩니다."}
+                        ⓘ 시간을 입력하지 않으면 종일 일정으로 등록됩니다.
                       </p>
                     </div>
                   )}
@@ -1460,7 +1458,7 @@ export default function RequestPage() {
               <div className="flex gap-2">
                 <button
                   onClick={handleSave}
-                  disabled={saving}
+                  disabled={saving || halfDayBlocked}
                   className="px-5 py-2.5 bg-blue-500 text-white rounded-xl text-sm font-semibold hover:bg-blue-600 disabled:opacity-60"
                 >
                   {saving

@@ -101,6 +101,35 @@ export function retimeNotificationBody(args: {
 
 // ── 처리 ──
 
+/**
+ * 신청의 구글 캘린더 일정 시각 맞추기 — hr 출처 일정만(없으면 "none"). 예외를 던지지 않는다(실패는 로그, DB 는 그대로).
+ * 관리자 반차 시각 수정과 시프트 변경 뒤 반차 맞춤(lib/half-day-shift-sync)이 같이 쓴다.
+ */
+export async function syncRequestCalendarTime(
+  req: { id: number; externalSource: string | null; externalEventId: string | null; calendarSourceId: number | null },
+  newIn: Date,
+  newOut: Date,
+  logTag: string
+): Promise<RetimeCalendarResult> {
+  if (req.externalSource !== "hr" || !req.externalEventId || !req.calendarSourceId) return "none";
+  try {
+    const src = await prisma.calendarSource.findUnique({
+      where: { id: req.calendarSourceId },
+      select: { calendarId: true },
+    });
+    const result = src ? await updateCalendarEventTime(src.calendarId, req.externalEventId, newIn, newOut) : "not_found";
+    if (result === "not_found") {
+      console.error(
+        `[${logTag}] 신청 #${req.id} 캘린더 일정을 찾지 못함 (DB 변경은 유지): eventId=${req.externalEventId}, calendarSourceId=${req.calendarSourceId}`
+      );
+    }
+    return result;
+  } catch (e) {
+    console.error(`[${logTag}] 신청 #${req.id} 캘린더 반영 실패 (DB 변경은 유지):`, e);
+    return "failed";
+  }
+}
+
 export async function retimeAttendanceRequest(
   session: Session,
   id: number,
@@ -180,26 +209,7 @@ export async function retimeAttendanceRequest(
   }
 
   // 캘린더 — 커밋 뒤, hr 출처 일정만. 시각이 같아도 다시 맞춘다("캘린더 다시 반영").
-  let calendar: RetimeCalendarResult = "none";
-  if (before.externalSource === "hr" && before.externalEventId && before.calendarSourceId) {
-    try {
-      const src = await prisma.calendarSource.findUnique({
-        where: { id: before.calendarSourceId },
-        select: { calendarId: true },
-      });
-      calendar = src
-        ? await updateCalendarEventTime(src.calendarId, before.externalEventId, newIn, newOut)
-        : "not_found";
-      if (calendar === "not_found") {
-        console.error(
-          `[retime] 신청 #${id} 캘린더 일정을 찾지 못함 (DB 변경은 유지): eventId=${before.externalEventId}, calendarSourceId=${before.calendarSourceId}`
-        );
-      }
-    } catch (e) {
-      calendar = "failed";
-      console.error(`[retime] 신청 #${id} 캘린더 반영 실패 (DB 변경은 유지):`, e);
-    }
-  }
+  const calendar = await syncRequestCalendarTime(before, newIn, newOut, "retime");
 
   const adminEmp = Number.isInteger(session.user.employeeId)
     ? await prisma.employee.findUnique({ where: { id: session.user.employeeId as number }, select: { name: true } })

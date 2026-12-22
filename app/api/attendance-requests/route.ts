@@ -236,7 +236,7 @@ export async function POST(request: NextRequest) {
       {
         id: result.id,
         status: result.status,
-        // 실제 저장된 시각 (반차를 시각 없이 보내면 그날 시프트 기본 시각으로 채워진다)
+        // 실제 저장된 시각 (반차는 늘 그날 시프트 기준 시각으로 정해진다)
         correctedCheckIn: result.correctedCheckIn,
         correctedCheckOut: result.correctedCheckOut,
         timesFilledFromShift: result.timesFilledFromShift,
