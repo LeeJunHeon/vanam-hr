@@ -137,9 +137,9 @@ export default function PerfReviewPanel({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return fail(res, data, "면담 기록을 저장하지 못했습니다.");
-      // 저장 중에 더 쓴 글이 있으면 그대로 '저장 안 함' — 기준은 방금 저장한 시각
+      // 다음 저장의 기준은 언제나 방금 저장한 시각. 저장 중에 더 쓴 글이 있으면 그대로 '저장 안 함'
+      if (typeof data.updatedAt === "string") setBaseUpdatedAt(data.updatedAt);
       if (editSeq.current === seq) setDirty(false);
-      else if (typeof data.updatedAt === "string") setBaseUpdatedAt(data.updatedAt);
       showToast("면담 기록을 저장했습니다.");
       await onChanged();
     } catch {

@@ -37,6 +37,7 @@ const { POST: sweepPost } = await import("@/app/api/internal/sweep-perf-cycles/r
 const { GET: supervisorsGet, PUT: supervisorsPut } = await import("@/app/api/performance/supervisors/route");
 const { GET: meGet } = await import("@/app/api/me/route");
 const { GET: portalMenusGet } = await import("@/app/api/portal-menus/route");
+const { POST: revisionPost } = await import("@/app/api/performance/sheets/request-revision/route");
 
 // ── 사람 ──
 const CEO = 1; // 관리자, 상급자 아님
@@ -587,4 +588,126 @@ test("/api/me·포털 메뉴 — 담당 직원이 있는 상급자에게만 성�
   for (const e of db.tables.employee) if (e.id === A || e.id === B) e.isActive = false;
   as(SUP);
   assert.equal((await call(meGet, "GET")).body.isPerfSupervisor, false);
+});
+
+// ── 예전에 열어 둔 창 (화면이 GET 으로 받은 버전을 저장·제출에 같이 보낸다) ──
+type Base = { baseDraftAt: string | null; baseSubmittedAt: string | null; baseRevisionRequestedAt: string | null };
+/** 화면이 하는 그대로 — GET 응답에서 버전 키 */
+async function windowBase(): Promise<Base> {
+  const m = (await mine()).body as Record<string, string | null>;
+  return {
+    baseDraftAt: m.draftUpdatedAt ?? m.draftSubmittedAt ?? null,
+    baseSubmittedAt: m.submittedAt ?? null,
+    baseRevisionRequestedAt: m.revisionRequestedAt ?? null,
+  };
+}
+const autoSaveFrom = (base: Base, content: PerfContent) => call(mySheetPut, "PUT", { ...yq, content, ...base });
+const draftFrom = (base: Base, content: PerfContent) => call(draftPost, "POST", { ...yq, content, ...base });
+const finalFrom = (base: Base, content: PerfContent) => call(submitPost, "POST", { ...yq, content, ...base });
+
+test("예전 창 — 다른 창이 다시 낸 뒤 자동 저장·초안·최종 제출은 409 stale, 아무것도 바뀌지 않음", async () => {
+  as(A);
+  assert.equal((await draft(PARTIAL)).status, 200);
+  const oldWin = await windowBase();
+  // 다른 창: 초안을 고쳐 다시 제출
+  setNow("2026-12-28T11:00:00");
+  const newWin = await windowBase();
+  const second = { basic: { department: "생산팀" } };
+  assert.equal((await draftFrom(newWin, second)).status, 200);
+  const snap = () => JSON.stringify(db.tables.perfSheet[0]);
+  const before = snap();
+  const logCount = db.tables.perfSheetLog.length;
+
+  setNow("2026-12-28T11:05:00");
+  const put = await autoSaveFrom(oldWin, { basic: { department: "옛 창" } });
+  assert.deepEqual([put.status, put.body.code], [409, "stale"]);
+  const d = await draftFrom(oldWin, { basic: { department: "옛 창" } });
+  assert.deepEqual([d.status, d.body.code], [409, "stale"]);
+  // 다른 창: 최종 제출 → 옛 창(초안만 알던 창)의 최종 제출도 stale
+  const fin = fullContent();
+  const latest = await windowBase();
+  assert.equal(snap(), before);
+  assert.equal((await finalFrom(latest, fin)).status, 200);
+  const afterFinal = snap();
+  const f = await finalFrom(oldWin, fin);
+  assert.deepEqual([f.status, f.body.code], [409, "stale"]);
+  // 초안은 알았지만 최종 제출은 모르는 창의 자동 저장도 stale
+  const put2 = await autoSaveFrom(latest, { ...fin, reflection: { a: 1 } } as PerfContent);
+  assert.deepEqual([put2.status, put2.body.code], [409, "stale"]);
+  assert.equal(snap(), afterFinal);
+  assert.equal(db.tables.perfSheetLog.length, logCount + 1); // 최종 제출 기록 하나만
+});
+
+test("예전 창 — 수정 요청을 모르고 다시 제출하면 409 stale (자동 저장은 된다)", async () => {
+  as(A);
+  await draft(PARTIAL);
+  const fin = fullContent();
+  assert.equal((await final(fin)).status, 200);
+  const win = await windowBase();
+  asCeo();
+  setNow("2026-12-28T11:00:00");
+  const rv = await call(revisionPost, "POST", { employeeId: A, ...yq, reason: "목표 수치 보완" });
+  assert.equal(rv.status, 200, JSON.stringify(rv.body));
+  as(A);
+  setNow("2026-12-28T11:10:00");
+  assert.equal((await autoSaveFrom(win, fin)).status, 200); // 자동 저장은 초안 버전·최종 제출 시각만 본다
+  const submittedAt = (db.tables.perfSheet[0].submittedAt as Date).toISOString();
+  const r = await finalFrom(win, fin);
+  assert.deepEqual([r.status, r.body.code], [409, "stale"]);
+  assert.equal((db.tables.perfSheet[0].submittedAt as Date).toISOString(), submittedAt);
+  // 다시 불러온 창은 낼 수 있다
+  assert.equal((await finalFrom(await windowBase(), fin)).status, 200);
+});
+
+test("버전 키가 없는 요청(배포 전에 열어 둔 창)은 비교하지 않고 지금처럼 저장·제출", async () => {
+  as(A);
+  await draft(PARTIAL);
+  setNow("2026-12-28T11:00:00");
+  await draft({ basic: { department: "생산팀" } });
+  assert.equal((await call(mySheetPut, "PUT", { ...yq, content: { basic: { department: "키 없음" } } })).status, 200);
+  assert.equal((db.tables.perfSheet[0].content as { basic: { department: string } }).basic.department, "키 없음");
+  assert.equal((await final(fullContent())).status, 200);
+});
+
+test("같은 창 — 쓰기 → 초안 → 최종 제출 → [수정하기] 자동 저장 → 다시 제출, 제출 응답으로 버전을 바꾸면 409 없음", async () => {
+  as(A);
+  const win = await windowBase(); // 성과표가 아직 없음 — 모두 null
+  assert.deepEqual({ ...win }, { baseDraftAt: null, baseSubmittedAt: null, baseRevisionRequestedAt: null }); // 복사본으로 — win 타입이 좁혀지지 않게
+  assert.equal((await autoSaveFrom(win, PARTIAL)).status, 200);
+  const d = await draftFrom(win, PARTIAL);
+  assert.equal(d.status, 200);
+  win.baseDraftAt = d.body.draftAt as string; // 화면: 초안 제출 응답
+  setNow("2026-12-28T11:00:00");
+  const fin = fullContent();
+  assert.equal((await autoSaveFrom(win, fin)).status, 200);
+  const f1 = await finalFrom(win, fin);
+  assert.equal(f1.status, 200, JSON.stringify(f1.body));
+  win.baseSubmittedAt = f1.body.submittedAt as string; // 화면: 최종 제출 응답
+  setNow("2026-12-28T12:00:00");
+  const edited = { ...fin, reflection: { a: 1 } } as PerfContent;
+  assert.equal((await autoSaveFrom(win, edited)).status, 200);
+  const f2 = await finalFrom(win, fin);
+  assert.equal(f2.status, 200, JSON.stringify(f2.body));
+  // 다시 불러온 값도 화면이 바꿔 둔 값과 같다
+  assert.deepEqual(await windowBase(), { ...win, baseSubmittedAt: f2.body.submittedAt as string });
+});
+
+test("/api/me — 상급자 여부 조회가 실패해도 200, isPerfSupervisor false", async () => {
+  as(SUP);
+  const delegate = db.client.perfSupervisor as { findMany: (...a: unknown[]) => Promise<unknown> };
+  const orig = delegate.findMany;
+  const origError = console.error;
+  console.error = () => {};
+  delegate.findMany = async () => {
+    throw new Error("db down");
+  };
+  try {
+    const r = await call(meGet, "GET");
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.body.isPerfSupervisor, false);
+  } finally {
+    delegate.findMany = orig;
+    console.error = origError;
+  }
+  assert.equal((await call(meGet, "GET")).body.isPerfSupervisor, true);
 });

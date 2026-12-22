@@ -34,6 +34,9 @@ import {
   type SheetStatus,
   type YearQuarter,
   finalSubmitTimes,
+  isPerfSheetStale,
+  PERF_SHEET_STALE,
+  type PerfSheetBase,
 } from "@/lib/performance/rules";
 import {
   SHEET_SNAPSHOT_ACTIONS,
@@ -147,7 +150,7 @@ export type SubmitResult =
       priorStatus: string | null;
       revisionRequestedById: number | null;
     }
-  | { kind: "conflict"; error: string }
+  | { kind: "conflict"; error: string; code?: "stale" }
   | { kind: "invalid"; error: string; errors?: string[] };
 
 /**
@@ -161,7 +164,9 @@ export async function submitSheet(
   employeeId: number,
   yq: YearQuarter,
   rawContent: unknown,
-  todayYmd: string
+  todayYmd: string,
+  /** 화면이 보던 버전 — 다르면 409 stale, 아무것도 저장하지 않는다 (키가 없으면 비교 안 함) */
+  base: PerfSheetBase = {}
 ): Promise<SubmitResult> {
   // 제출 순간의 프로필(이름·상급자) — 최종 제출 때 profile_snapshot 에 저장 (다시 제출하면 갱신)
   const profile = kind === "final" ? await loadEmployeeProfile(employeeId) : null;
@@ -182,6 +187,9 @@ export async function submitSheet(
                 status: true,
                 draftContent: true,
                 draftSubmittedAt: true,
+                draftUpdatedAt: true,
+                submittedAt: true,
+                revisionRequestedAt: true,
                 reviewFinalizedAt: true,
                 revisionRequestedById: true,
               },
@@ -189,6 +197,20 @@ export async function submitSheet(
           : Promise.resolve(null),
         tx.perfCycle.findUnique({ where: { year_quarter: yq } }),
       ]);
+      // 예전에 열어 둔 창 — 그 사이 다른 창·기기에서 제출했거나 수정 요청이 왔으면 막는다 (잠근 뒤 읽은 값과 비교)
+      if (
+        isPerfSheetStale(
+          base,
+          {
+            draftVersion: sheet ? draftVersionOf(sheet) : null,
+            submittedAt: sheet?.submittedAt?.toISOString() ?? null,
+            revisionRequestedAt: sheet?.revisionRequestedAt?.toISOString() ?? null,
+          },
+          true
+        )
+      ) {
+        return { kind: "conflict", error: PERF_SHEET_STALE, code: "stale" };
+      }
       const sentFeedbackCount = sheet
         ? await tx.perfFeedback.count({ where: { sheetId: sheet.id, sentAt: { not: null } } })
         : 0;

@@ -155,7 +155,7 @@ test("시프트 변경 뒤 — 기준 시각 그대로인 반차만 바뀜, 관�
     { id: 4, ymd: "2026-12-29", code: "HALF_PM", stored: { in: "14:00", out: "18:00" }, before: { in: "14:00", out: "18:00" }, after: { in: "14:00", out: "18:00" } },
     // 예전 기준(09~13)으로 저장된 반차 — 바꾸기 전 기준(09~14)과 달라 관리자가 고친 것으로 보고 둔다
     { id: 5, ymd: "2026-12-30", code: "HALF_AM", stored: { in: "09:00", out: "13:00" }, before: AM_9, after: AM_7 },
-    // 바꾸기 전에도 계산할 수 없던 날
+    // 바꾸기 전에는 계산할 수 없던 날(휴무 등) — 새 기준이 있으면 새 기준으로
     { id: 6, ymd: "2026-12-31", code: "HALF_AM", stored: AM_9, before: null, after: AM_7 },
   ]);
   assert.deepEqual(plan, [
@@ -164,7 +164,7 @@ test("시프트 변경 뒤 — 기준 시각 그대로인 반차만 바뀜, 관�
     { id: 3, action: "keep", reason: "unavailable" },
     { id: 4, action: "keep", reason: "same" },
     { id: 5, action: "keep", reason: "edited" },
-    { id: 6, action: "keep", reason: "edited" },
+    { id: 6, action: "change", from: AM_9, to: AM_7 },
   ]);
 });
 

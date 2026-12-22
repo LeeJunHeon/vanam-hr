@@ -218,13 +218,15 @@ const sameRange = (a: TimeRange | null, b: TimeRange | null) => !!a && !!b && a.
 
 /**
  * 어떤 반차를 어떻게 바꿀지.
- *  - 저장 시각 ≠ 바꾸기 전 기준 시각 → 관리자가 따로 고친 것으로 보고 유지(edited)
+ *  - 바꾸기 전 기준이 있는데 저장 시각과 다르면 → 관리자가 따로 고친 것으로 보고 유지(edited)
+ *  - 바꾸기 전 기준을 구할 수 없던 반차(그 시프트에서 휴무일 등)는 고친 것인지 알 수 없으므로 새 기준을 따른다
+ *    (시프트를 잘못 골랐다가 다시 고른 경우 — 휴무일이었던 날의 반차가 옛 시각에 남지 않게)
  *  - 새 시프트에서 계산 불가(휴무일 등) → 유지(unavailable, 서버가 로그)
  *  - 새 기준 시각이 저장 시각과 같으면 유지(same), 다르면 바꾼다(change)
  */
 export function planHalfDayRetimes(items: HalfDayRetimeItem[]): HalfDayRetimeDecision[] {
   return items.map((it): HalfDayRetimeDecision => {
-    if (!sameRange(it.stored, it.before)) return { id: it.id, action: "keep", reason: "edited" };
+    if (it.before && !sameRange(it.stored, it.before)) return { id: it.id, action: "keep", reason: "edited" };
     if (!it.after) return { id: it.id, action: "keep", reason: "unavailable" };
     if (sameRange(it.stored, it.after)) return { id: it.id, action: "keep", reason: "same" };
     return { id: it.id, action: "change", from: it.stored, to: it.after };

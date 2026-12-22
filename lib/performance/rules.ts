@@ -282,7 +282,54 @@ export function effectiveSheetStatus(
   return "none";
 }
 
-/** 초안을 늦게 냈는지 — 처음 제출한 시각의 KST 날짜가 초안 마감일보다 뒤 */
+// ── 예전에 열어 둔 창의 저장·제출 막기 ──
+
+/** 다른 창·기기에서 제출했거나 수정 요청이 와서 이 창이 보던 성과표가 바뀐 경우 (409, code "stale") */
+export const PERF_SHEET_STALE =
+  "다른 창이나 기기에서 제출했거나 수정 요청이 왔습니다. 이 창에서 방금 쓴 내용은 저장되지 않았습니다.";
+
+/**
+ * 화면이 GET 으로 받은 성과표 버전 — 자동 저장·제출 요청에 함께 보낸다.
+ * 키가 아예 없으면(이 기능 전에 열어 둔 창) 그 항목은 비교하지 않는다.
+ */
+export interface PerfSheetBase {
+  /** 초안 버전 = draftUpdatedAt ?? draftSubmittedAt (서버 draftVersionOf 와 같은 값) */
+  baseDraftAt?: string | null;
+  baseSubmittedAt?: string | null;
+  baseRevisionRequestedAt?: string | null;
+}
+const PERF_BASE_KEYS = ["baseDraftAt", "baseSubmittedAt", "baseRevisionRequestedAt"] as const;
+
+/** 요청 본문에서 버전 키만 — 있는 키만 담는다 (문자열이 아니면 null) */
+export function parsePerfSheetBase(body: unknown): PerfSheetBase {
+  const out: PerfSheetBase = {};
+  if (!body || typeof body !== "object") return out;
+  for (const k of PERF_BASE_KEYS) {
+    if (k in body) {
+      const v = (body as Record<string, unknown>)[k];
+      out[k] = typeof v === "string" ? v : null;
+    }
+  }
+  return out;
+}
+
+/**
+ * 화면이 보던 버전과 지금 성과표가 다른지 — ISO 문자열로 비교 (성과표 행을 잠근 뒤 읽은 값).
+ * 자동 저장은 초안 버전·최종 제출 시각, 제출(초안·최종)은 수정 요청 시각까지 본다.
+ */
+export function isPerfSheetStale(
+  base: PerfSheetBase,
+  current: { draftVersion: string | null; submittedAt: string | null; revisionRequestedAt: string | null },
+  checkRevision: boolean
+): boolean {
+  const differs = (b: string | null | undefined, c: string | null) => b !== undefined && (b ?? null) !== c;
+  return (
+    differs(base.baseDraftAt, current.draftVersion) ||
+    differs(base.baseSubmittedAt, current.submittedAt) ||
+    (checkRevision && differs(base.baseRevisionRequestedAt, current.revisionRequestedAt))
+  );
+}
+
 /**
  * 최종 제출 표시 — 최종 제출 기록(submit·resubmit)이 2건 이상일 때만 "처음 시각, 마지막 시각 수정".
  * 시각을 비교하지 않는다 (perf_sheets.submitted_at 과 기록 created_at 이 몇 ms 다를 수 있다).
@@ -301,6 +348,7 @@ export function finalSubmitTimes(
   return { firstSubmittedAt: finals[0], editedAt: submittedAt };
 }
 
+/** 초안을 늦게 냈는지 — 처음 제출한 시각의 KST 날짜가 초안 마감일보다 뒤 */
 export function isLateDraft(draftSubmittedAt: string | null | undefined, draftEnd: string | null | undefined): boolean {
   return !!draftSubmittedAt && !!draftEnd && kstYmdOfIso(draftSubmittedAt) > draftEnd;
 }

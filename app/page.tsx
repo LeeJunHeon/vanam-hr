@@ -5,6 +5,7 @@ import { useSession } from "next-auth/react";
 import { Menu } from "lucide-react";
 import Sidebar from "@/components/Sidebar";
 import { DEFAULT_PAGE, canOpenPage, isPageId, needsPerfSupervisorCheck, type PageId } from "@/lib/menus";
+import { confirmPageLeave } from "@/lib/page-leave-guard";
 import { readPageParam, writePageParam, recordMenuUsage } from "@/lib/launcher";
 import NotificationBell from "@/components/NotificationBell";
 import ThemeToggle from "@/components/ThemeToggle";
@@ -105,6 +106,8 @@ export default function Home() {
   const navigate = useCallback(
     (next: PageId) => {
       if (next === page) return;
+      // 지금 화면에 저장하지 않은 글이 있으면 확인 — 취소하면 옮기지 않는다 (lib/page-leave-guard)
+      if (!confirmPageLeave()) return;
       setPage(next);
       if (!canOpenPage(next, { isAdmin, isPerfSupervisor })) return; // 가드가 되돌릴 화면은 기록하지 않음
       recordMenuUsage(next);

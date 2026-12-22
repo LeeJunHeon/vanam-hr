@@ -6,6 +6,7 @@ import Toggle from "@/components/Toggle";
 import { PerfExampleBadge, PerfStatusBadge } from "@/components/performance/PerfSheetForm";
 import PerfReviewPanel from "@/components/performance/PerfReviewPanel";
 import PerfReviewerViewer, { FEEDBACK_LEAVE_CONFIRM } from "@/components/performance/PerfReviewerViewer";
+import { setPageLeaveGuard } from "@/lib/page-leave-guard";
 import PerfSupervisorModal from "@/components/performance/PerfSupervisorModal";
 import {
   HOLIDAY_NOTE_LABELS,
@@ -191,6 +192,17 @@ export default function PerformanceAdminPage() {
   // 직원·분기를 새로 열 때만 +1 — 열람(검토 의견·04 패널)을 새로 만드는 key.
   // 저장 뒤·[다시 불러오기]는 내용만 바꾸고 새로 만들지 않는다 (입력하던 글 유지)
   const [openSeq, setOpenSeq] = useState(0);
+  // 지금 열린 열람 번호 — 직원·분기를 열 때, 열람을 닫을 때, 회차를 바꿀 때 올린다.
+  // 저장 뒤 다시 불러오기는 그 저장을 시작한 열람이 아직 열려 있을 때만 한다 (앞 직원 성과가 뒤 직원 이름 아래 보이지 않게)
+  const openSeqRef = useRef(0);
+  const bumpOpen = useCallback(() => {
+    openSeqRef.current += 1;
+    setOpenSeq(openSeqRef.current);
+  }, []);
+  // 서버가 아직 제출하지 않은 성과라고 답함(404) — 오류가 아니라 안내 문구
+  const [notSubmitted, setNotSubmitted] = useState(false);
+  // 제출 현황 요청 번호 — 마지막 요청의 응답만 반영
+  const rowsReq = useRef(0);
   // 04 패널에 저장하지 않은 변경이 있는지 (이동·창 닫기 확인) — PerfReviewPanel 이 자기 dirty 로만 맞춘다
   const reviewDirtyRef = useRef(false);
   // 보내거나 저장하지 않은 검토 의견이 있는지 (같은 확인 방식)
@@ -219,17 +231,23 @@ export default function PerformanceAdminPage() {
   const isSupervisor = !!viewerInfo?.isSupervisor;
   const cycle = cycles.find((c) => c.id === cycleId) ?? null;
 
-  const loadRows = useCallback(async (id: number) => {
-    setRowsLoading(true);
+  /** 제출 현황 — 지금 회차의 마지막 요청 응답만 반영. silent 면 목록을 흐리게 하지 않는다 (배지 갱신·직원 열기) */
+  const loadRows = useCallback(async (id: number, silent = false) => {
+    // 그 사이 회차를 바꿨으면 요청하지 않는다 (지금 회차 요청의 차례를 빼앗지 않게)
+    if (id !== cycleIdRef.current) return;
+    const req = ++rowsReq.current;
+    const current = () => req === rowsReq.current && id === cycleIdRef.current;
+    if (!silent) setRowsLoading(true);
     try {
       const res = await fetch(`/api/performance/cycles/${id}/status`, { cache: "no-store" });
       const data = await res.json().catch(() => ({}));
+      if (!current()) return;
       if (res.ok) setRows(data.rows ?? []);
-      else setLoadError(data.error ?? "제출 현황을 불러오지 못했습니다.");
+      else if (!silent) setLoadError(data.error ?? "제출 현황을 불러오지 못했습니다.");
     } catch {
-      setLoadError("네트워크 오류로 제출 현황을 불러오지 못했습니다.");
+      if (current() && !silent) setLoadError("네트워크 오류로 제출 현황을 불러오지 못했습니다.");
     } finally {
-      setRowsLoading(false);
+      if (req === rowsReq.current) setRowsLoading(false);
     }
   }, []);
 
@@ -239,12 +257,13 @@ export default function PerformanceAdminPage() {
       cycleIdRef.current = id;
       setCycleId(id);
       sheetReq.current++;
+      bumpOpen();
       setViewEmpId(null);
       setSheet(null);
       setRows([]);
       if (id != null) loadRows(id);
     },
-    [loadRows]
+    [loadRows, bumpOpen]
   );
 
   const loadAuto = useCallback(async () => {
@@ -296,7 +315,10 @@ export default function PerformanceAdminPage() {
   const loadSheet = useCallback(async (employeeId: number, year: number, quarter: number, refresh = false) => {
     const req = ++sheetReq.current;
     setSheetLoading(true);
-    if (!refresh) setSheetError("");
+    if (!refresh) {
+      setSheetError("");
+      setNotSubmitted(false);
+    }
     try {
       const res = await fetch(
         `/api/performance/sheets?employeeId=${employeeId}&year=${year}&quarter=${quarter}`,
@@ -308,9 +330,12 @@ export default function PerformanceAdminPage() {
         const msg = data.error ?? "성과를 불러오지 못했습니다.";
         if (refresh) return showRefreshError(msg);
         setSheet(null);
-        setSheetError(msg);
+        // 아직 제출하지 않은 성과 — 오류가 아니라 안내
+        if (res.status === 404) setNotSubmitted(true);
+        else setSheetError(msg);
         return;
       }
+      setNotSubmitted(false);
       setSheet(data);
     } catch {
       if (req !== sheetReq.current) return;
@@ -348,6 +373,12 @@ export default function PerformanceAdminPage() {
     feedbackDirtyRef.current = false;
     return true;
   };
+  const confirmLeaveRef = useRef(confirmLeave);
+  useEffect(() => {
+    confirmLeaveRef.current = confirmLeave;
+  });
+  // 왼쪽 메뉴·알림으로 다른 화면에 갈 때도 같은 확인 (app/page.tsx navigate 가 부른다). 떠날 때 해제
+  useEffect(() => setPageLeaveGuard(() => confirmLeaveRef.current()), []);
 
   // 관리자가 아닌 상급자는 서버가 담당 직원만 보내 준다. 상급자인 관리자는 [내 담당 | 전체]
   const showScope = isAdmin && isSupervisor;
@@ -364,22 +395,19 @@ export default function PerformanceAdminPage() {
     if (!confirmLeave()) return;
     setViewEmpId(employeeId);
     setViewQuarter({ year: cycle.year, quarter: cycle.quarter });
-    setOpenSeq((n) => n + 1);
-    const row = rows.find((r) => r.employeeId === employeeId);
+    bumpOpen();
     // 새로 여는 열람은 받은 성과로만 그린다 — 이전 직원 성과로 먼저 그리면 그 글을 들고 '저장 안 함'으로 보인다
     setSheet(null);
-    if (row?.hasSubmitted) {
-      loadSheet(employeeId, cycle.year, cycle.quarter);
-    } else {
-      sheetReq.current++;
-      setSheetLoading(false);
-      setSheetError("");
-    }
+    // 목록의 hasSubmitted 와 관계없이 서버에 묻는다 (화면을 열어 둔 사이 제출했을 수 있다). 404 면 안내 문구.
+    // 목록도 조용히 새로 불러온다 (비우거나 흐리게 하지 않는다)
+    loadSheet(employeeId, cycle.year, cycle.quarter);
+    loadRows(cycle.id, true);
   };
 
   const closeViewer = () => {
     if (!confirmLeave()) return;
     sheetReq.current++;
+    bumpOpen();
     setViewEmpId(null);
     setSheet(null);
   };
@@ -396,7 +424,7 @@ export default function PerformanceAdminPage() {
     if (!h) return;
     if (!confirmLeave()) return;
     setViewQuarter({ year: h.year, quarter: h.quarter });
-    setOpenSeq((n) => n + 1);
+    bumpOpen();
     setSheet(null);
     loadSheet(viewEmpId, h.year, h.quarter);
   };
@@ -404,20 +432,31 @@ export default function PerformanceAdminPage() {
   const viewRow = rows.find((r) => r.employeeId === viewEmpId) ?? null;
   const viewIdx = viewableRows.findIndex((r) => r.employeeId === viewEmpId);
 
-  /** 04 저장·확정·확정 취소, 검토 의견 저장 뒤 — 목록 배지와 열람 내용 다시 불러오기 */
+  // 이 렌더의 열람 — 저장·요청을 시작한 열람을 기억해, 끝났을 때 아직 열려 있을 때만 다시 불러온다
+  const seqHere = openSeq;
+  const empHere = viewEmpId;
+  const quarterHere = viewQuarter;
+  const cycleHere = cycleId;
+  /** 그 열람이 아직 열려 있으면 내용만 다시 불러오기 (sheetReq 를 올리기 전에 확인) */
+  const reloadIfStillOpen = async () => {
+    if (openSeqRef.current !== seqHere || empHere == null || !quarterHere) return;
+    await loadSheet(empHere, quarterHere.year, quarterHere.quarter, true);
+  };
+
+  /** 04 저장·확정·확정 취소, 검토 의견 저장 뒤 — 목록 배지(지금 회차일 때)와 열람 내용(아직 열려 있을 때) */
   const afterReviewChange = async () => {
     const tasks: Promise<unknown>[] = [];
-    if (cycleId != null) tasks.push(loadRows(cycleId));
-    if (viewEmpId != null && viewQuarter) tasks.push(loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true));
+    if (cycleHere != null) tasks.push(loadRows(cycleHere, true));
+    tasks.push(reloadIfStillOpen());
     await Promise.all(tasks);
   };
 
   const afterRevision = async () => {
     setRevisionOpen(false);
     showToast("수정을 요청했습니다.");
-    if (cycleId != null) await loadRows(cycleId);
-    if (viewEmpId != null && viewQuarter) await loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true);
-    loadCycles(cycleId);
+    if (cycleHere != null) await loadRows(cycleHere, true);
+    await reloadIfStillOpen();
+    loadCycles(cycleHere);
   };
 
   // ── 열람 패널 — 한 번만 그린다. 배치는 CSS 로: lg 이상은 오른쪽 칸, 좁은 화면은 직원을 골랐을 때 전체 화면.
@@ -468,7 +507,7 @@ export default function PerformanceAdminPage() {
               viewerName={sheet.viewerName ?? ""}
               dirtyRef={reviewDirtyRef}
               onChanged={afterReviewChange}
-              onReload={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true)}
+              onReload={reloadIfStillOpen}
               showToast={showToast}
             />
           )}
@@ -505,14 +544,14 @@ export default function PerformanceAdminPage() {
           </button>
         </div>
 
-        {!viewRow.hasSubmitted ? (
+        {sheetLoading && !sheet ? (
+          <div className="flex justify-center py-16">
+            <Loader2 className="animate-spin text-gray-400" size={28} />
+          </div>
+        ) : notSubmitted ? (
           <div className="bg-gray-50 border border-gray-200 rounded-2xl px-4 py-6 text-center text-sm text-gray-500">
             <Lock size={18} className="mx-auto mb-2 text-gray-300" />
             아직 초안이나 최종본을 제출하지 않아 내용을 볼 수 없습니다.
-          </div>
-        ) : sheetLoading && !sheet ? (
-          <div className="flex justify-center py-16">
-            <Loader2 className="animate-spin text-gray-400" size={28} />
           </div>
         ) : sheetError ? (
           <div className="text-sm text-rose-600">{sheetError}</div>
@@ -543,7 +582,7 @@ export default function PerformanceAdminPage() {
                 year={viewQuarter.year}
                 quarter={viewQuarter.quarter}
                 dirtyRef={feedbackDirtyRef}
-                onReloadSheet={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true)}
+                onReloadSheet={reloadIfStillOpen}
                 onFeedbackSaved={afterReviewChange}
                 showToast={showToast}
                 adminExtras={adminExtras}

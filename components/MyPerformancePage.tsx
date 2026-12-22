@@ -39,7 +39,14 @@ import {
   type SheetAccess,
   type SheetStatus,
   type YearQuarter,
+  PERF_SHEET_STALE,
+  type PerfSheetBase,
 } from "@/lib/performance/rules";
+
+/** 같은 분기인지 (a 가 없으면 false) */
+function sameQuarter(a: YearQuarter | null, b: YearQuarter): boolean {
+  return !!a && a.year === b.year && a.quarter === b.quarter;
+}
 
 interface QuarterItem {
   year: number;
@@ -123,6 +130,8 @@ export default function MyPerformancePage() {
   const [submitError, setSubmitError] = useState("");
   const [serverErrors, setServerErrors] = useState<string[]>([]);
   const [toast, setToast] = useState("");
+  // 다른 창·기기에서 제출했거나 수정 요청이 와서 이 창이 보던 성과표가 바뀜 (409 stale) — 자동 저장을 멈춘다
+  const [stale, setStale] = useState(false);
   // 최종 제출 뒤 [수정하기]를 눌러 고치는 중인지 (그 전에는 제출본을 읽기 전용으로 보여 준다)
   const [editing, setEditing] = useState(false);
   // 최종 제출 뒤 읽기 화면의 [초안 | 최종] 전환
@@ -141,6 +150,9 @@ export default function MyPerformancePage() {
   // 성과표를 불러온 횟수 — 업로드가 끝났을 때 그 사이 다시 불러왔으면(다른 분기에 갔다 돌아온 경우 포함) 결과를 버린다
   const loadVerRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // GET 으로 받은 성과표 버전 — 자동 저장·제출에 함께 보낸다 (서버가 지금 값과 비교해 다르면 409 stale)
+  const baseRef = useRef<PerfSheetBase>({});
+  const staleRef = useRef(false);
   // 저장 요청을 순서대로 보내기 위한 체인 (늦게 보낸 저장이 먼저 끝나 덮어쓰는 것 방지)
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
 
@@ -156,8 +168,7 @@ export default function MyPerformancePage() {
       const res = await fetch(`${SHEET_URL}?year=${q.year}&quarter=${q.quarter}`, { cache: "no-store" });
       const data = await res.json().catch(() => ({}));
       // 응답이 오기 전에 다른 분기로 바뀌었으면 버린다
-      const cur = selectedRef.current;
-      if (!cur || cur.year !== q.year || cur.quarter !== q.quarter) return;
+      if (!sameQuarter(selectedRef.current, q)) return;
       if (!res.ok) {
         setSheet(null);
         setLoadError(data.error ?? "성과를 불러오지 못했습니다.");
@@ -169,6 +180,13 @@ export default function MyPerformancePage() {
       const startEditing = sd.access.canEdit && sd.status !== "submitted";
       // 불러온 직후에는 저장하지 않는다
       loadVerRef.current += 1;
+      baseRef.current = {
+        baseDraftAt: sd.draftUpdatedAt ?? sd.draftSubmittedAt ?? null,
+        baseSubmittedAt: sd.submittedAt ?? null,
+        baseRevisionRequestedAt: sd.revisionRequestedAt ?? null,
+      };
+      staleRef.current = false;
+      setStale(false);
       contentRef.current = initial;
       dirtyRef.current = false;
       canEditRef.current = startEditing;
@@ -181,9 +199,13 @@ export default function MyPerformancePage() {
       setSaveError("");
       setSavedAt(null);
     } catch {
+      // 응답 전에 분기가 바뀌었으면 아무것도 하지 않는다. 지금 고른 분기면 표를 비운다
+      // (앞 분기 표가 남아 있으면 그 글이 새 분기로 제출될 수 있다)
+      if (!sameQuarter(selectedRef.current, q)) return;
+      setSheet(null);
       setLoadError("네트워크 오류로 성과를 불러오지 못했습니다.");
     } finally {
-      setSheetLoading(false);
+      if (sameQuarter(selectedRef.current, q)) setSheetLoading(false);
     }
   }, []);
 
@@ -194,6 +216,8 @@ export default function MyPerformancePage() {
       selectedRef.current = q;
       dirtyRef.current = false;
       canEditRef.current = false;
+      staleRef.current = false;
+      setStale(false);
       loadVerRef.current += 1;
       setSelected(q);
       loadSheet(q);
@@ -227,9 +251,11 @@ export default function MyPerformancePage() {
     }
     const q = selectedRef.current;
     if (!q || !dirtyRef.current || !canEditRef.current) return Promise.resolve(true);
+    // 다른 창·기기의 제출을 알게 된 뒤에는 저장하지 않는다 (글은 화면에 그대로 둔다)
+    if (staleRef.current) return Promise.resolve(false);
 
     const ver = editVerRef.current;
-    const body = JSON.stringify({ year: q.year, quarter: q.quarter, content: contentRef.current });
+    const body = JSON.stringify({ year: q.year, quarter: q.quarter, content: contentRef.current, ...baseRef.current });
 
     if (opts?.keepalive) {
       dirtyRef.current = false;
@@ -268,6 +294,12 @@ export default function MyPerformancePage() {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (isCurrent()) {
+            if (res.status === 409 && data.code === "stale") {
+              staleRef.current = true;
+              setStale(true);
+              setSaveState("idle");
+              return false;
+            }
             setSaveState("error");
             setSaveError(data.error ?? "저장하지 못했습니다.");
           }
@@ -398,15 +430,28 @@ export default function MyPerformancePage() {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ year: selected.year, quarter: selected.quarter, content: contentRef.current }),
+        body: JSON.stringify({ year: selected.year, quarter: selected.quarter, content: contentRef.current, ...baseRef.current }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 409 && data.code === "stale") {
+          // 제출 창을 닫고 안내 — 쓰던 글은 화면에 그대로
+          staleRef.current = true;
+          setStale(true);
+          setSubmitKind(null);
+          return;
+        }
         setSubmitError(data.error ?? "제출하지 못했습니다.");
         if (Array.isArray(data.errors)) setServerErrors(data.errors);
         return;
       }
       dirtyRef.current = false;
+      // 이 창이 낸 제출 — 새 버전으로 바꿔 둔다 (다시 불러오기 전에 저장이 나가도 409 가 나지 않게)
+      if (submitKind === "final" && typeof data.submittedAt === "string") {
+        baseRef.current = { ...baseRef.current, baseSubmittedAt: data.submittedAt };
+      } else if (submitKind !== "final" && typeof data.draftAt === "string") {
+        baseRef.current = { ...baseRef.current, baseDraftAt: data.draftAt };
+      }
       setSubmitKind(null);
       showToast(
         submitKind === "final" ? "최종 제출했습니다." : submitKind === "draft" ? "초안을 제출했습니다." : "초안을 다시 제출했습니다."
@@ -745,6 +790,19 @@ export default function MyPerformancePage() {
           </div>
         )}
       </div>
+
+      {stale && (
+        <div className="flex flex-wrap items-center gap-2 bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 text-sm text-amber-800">
+          <AlertTriangle size={16} className="shrink-0" />
+          <span className="flex-1 min-w-0">{PERF_SHEET_STALE}</span>
+          <button
+            onClick={() => selected && loadSheet(selected)}
+            className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-amber-200 rounded-lg text-xs font-semibold hover:bg-amber-100"
+          >
+            <RotateCcw size={12} />다시 불러오기
+          </button>
+        </div>
+      )}
 
       {listLoading ? (
         <div className="flex items-center justify-center py-20 text-gray-400">

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth-helpers";
-import { checkQuarter, parseYearQuarter } from "@/lib/performance/rules";
+import { checkQuarter, parsePerfSheetBase, parseYearQuarter } from "@/lib/performance/rules";
 import {
   cleanupSheetFiles,
   loadStartQuarter,
@@ -12,7 +12,7 @@ import { notifyFinalSubmitted } from "@/lib/performance/flow-notify";
 
 export const dynamic = "force-dynamic";
 
-// POST /api/performance/my/submit — 최종 제출 { year, quarter, content }
+// POST /api/performance/my/submit — 최종 제출 { year, quarter, content, baseDraftAt?, baseSubmittedAt?, baseRevisionRequestedAt? }
 // 초안 단계가 있는 회차는 초안을 낸 뒤에만. 최종 마감 전이면 고쳐서 다시 제출할 수 있다(04 확정 전).
 // 처음 제출이면 상급자에게, 수정 요청 뒤 다시 제출이면 상급자와 요청한 관리자에게 알린다(스스로 다시 낸 것은 알리지 않음).
 export async function POST(request: NextRequest) {
@@ -32,9 +32,9 @@ export async function POST(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
 
-    const result = await submitSheet("final", employeeId, yq, body?.content, todayYmd);
+    const result = await submitSheet("final", employeeId, yq, body?.content, todayYmd, parsePerfSheetBase(body));
     if (result.kind === "conflict") {
-      return NextResponse.json({ error: result.error }, { status: 409 });
+      return NextResponse.json({ error: result.error, ...(result.code ? { code: result.code } : {}) }, { status: 409 });
     }
     if (result.kind === "invalid") {
       return NextResponse.json({ error: result.error, errors: result.errors ?? [] }, { status: 400 });

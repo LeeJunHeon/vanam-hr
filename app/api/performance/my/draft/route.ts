@@ -1,7 +1,7 @@
 // 내 성과 초안 제출·다시 제출 API — 필수 칸 검사 없이 내용이 있으면 제출, 상급자에게 알림.
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth-helpers";
-import { checkQuarter, parseYearQuarter } from "@/lib/performance/rules";
+import { checkQuarter, parsePerfSheetBase, parseYearQuarter } from "@/lib/performance/rules";
 import {
   UNREFERENCED_FILE_GRACE_MS,
   cleanupSheetFiles,
@@ -14,7 +14,7 @@ import { notifyDraftSubmitted } from "@/lib/performance/flow-notify";
 
 export const dynamic = "force-dynamic";
 
-// POST /api/performance/my/draft — 초안 제출 { year, quarter, content }
+// POST /api/performance/my/draft — 초안 제출 { year, quarter, content, baseDraftAt?, baseSubmittedAt?, baseRevisionRequestedAt? }
 // 제출 시작일 ~ 최종 마감일, 대상자. 필수 칸·합계 검사 없이 내용이 하나라도 있으면 된다.
 // 다시 제출은 보낸 검토 의견이 없고, 최종 제출 전이고, 제출한 초안과 내용이 다를 때만. 상급자에게 perf_draft 알림.
 export async function POST(request: NextRequest) {
@@ -34,9 +34,9 @@ export async function POST(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
 
-    const result = await submitSheet("draft", employeeId, yq, body?.content, todayYmd);
+    const result = await submitSheet("draft", employeeId, yq, body?.content, todayYmd, parsePerfSheetBase(body));
     if (result.kind === "conflict") {
-      return NextResponse.json({ error: result.error }, { status: 409 });
+      return NextResponse.json({ error: result.error, ...(result.code ? { code: result.code } : {}) }, { status: 409 });
     }
     if (result.kind === "invalid") {
       return NextResponse.json({ error: result.error }, { status: 400 });

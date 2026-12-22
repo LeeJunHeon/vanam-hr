@@ -13,8 +13,11 @@ import {
   prevQuarter,
   quarterLabel,
   finalSubmitTimes,
+  isPerfSheetStale,
+  parsePerfSheetBase,
+  PERF_SHEET_STALE,
 } from "@/lib/performance/rules";
-import { loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
+import { draftVersionOf, loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
 import {
   UNREFERENCED_FILE_GRACE_MS,
   buildPerfInfo,
@@ -27,6 +30,7 @@ import {
   loadSheetFileMetas,
   loadStartQuarter,
   loadSupervisorsOf,
+  lockPerfSheet,
   perfTodayYmd,
   pickProfile,
   referencedFileMetas,
@@ -158,7 +162,8 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content } (작성 중 내용만 — 제출한 초안·최종본은 그대로)
+// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content, baseDraftAt?, baseSubmittedAt? }
+// (작성 중 내용만 — 제출한 초안·최종본은 그대로). 화면이 보던 초안 버전·최종 제출 시각이 지금과 다르면 409 code "stale"
 export async function PUT(request: NextRequest) {
   try {
     const sessionR = await requireSession();
@@ -174,15 +179,44 @@ export async function PUT(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
     const sanitized = sanitizeContent(body?.content);
+    const base = parsePerfSheetBase(body);
 
     const save = () => prisma.$transaction(async (tx) => {
+      // 행을 잠근 뒤 읽는다 — 동시에 들어온 제출과 순서를 맞추고, 화면이 보던 버전과 비교한다
+      const found = await tx.perfSheet.findUnique({
+        where: { employeeId_year_quarter: { employeeId, ...yq } },
+        select: { id: true },
+      });
+      if (found) await lockPerfSheet(tx, found.id);
       const [sheet, cycle] = await Promise.all([
-        tx.perfSheet.findUnique({
-          where: { employeeId_year_quarter: { employeeId, ...yq } },
-          select: { id: true, status: true, draftSubmittedAt: true, reviewFinalizedAt: true },
-        }),
+        found
+          ? tx.perfSheet.findUnique({
+              where: { id: found.id },
+              select: {
+                id: true,
+                status: true,
+                draftSubmittedAt: true,
+                draftUpdatedAt: true,
+                submittedAt: true,
+                reviewFinalizedAt: true,
+              },
+            })
+          : Promise.resolve(null),
         tx.perfCycle.findUnique({ where: { year_quarter: yq } }),
       ]);
+      if (
+        isPerfSheetStale(
+          base,
+          {
+            draftVersion: sheet ? draftVersionOf(sheet) : null,
+            submittedAt: sheet?.submittedAt?.toISOString() ?? null,
+            revisionRequestedAt: null,
+          },
+          false
+        )
+      ) {
+        return { ok: false as const, reason: PERF_SHEET_STALE, code: "stale" as const };
+      }
       const access = getSheetAccess({
         ...yq,
         todayYmd,
@@ -230,7 +264,8 @@ export async function PUT(request: NextRequest) {
     }
 
     if (!result.ok) {
-      return NextResponse.json({ error: result.reason ?? "수정할 수 없습니다." }, { status: 409 });
+      const code = "code" in result ? result.code : undefined;
+      return NextResponse.json({ error: result.reason ?? "수정할 수 없습니다.", ...(code ? { code } : {}) }, { status: 409 });
     }
 
     // 어디에도 쓰이지 않고 만든 지 하루가 지난 파일 정리 — 실패해도 저장 응답은 그대로

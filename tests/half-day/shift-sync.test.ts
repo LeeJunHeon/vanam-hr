@@ -413,6 +413,20 @@ test("패턴 시각을 고치면 그 패턴을 쓰는 직원 둘 다 맞춰지�
   assert.deepEqual(notifications.map((n) => n.employeeIds).sort(), [[EMP], [EMP2]]);
 });
 
+test("휴무로 바뀌었다가 다시 근무일이 되면 새 시프트로 (바꾸기 전 기준이 없던 날), 관리자가 고친 반차는 유지", async () => {
+  const mon = addReq({ ymd: "2026-12-28", code: "HALF_AM", in: "09:00", out: "14:00" }); // 월
+  const edited = addReq({ ymd: "2026-12-29", code: "HALF_AM", in: "09:00", out: "13:30" }); // 화 — 관리자가 고친 것
+  // 1) 09~18 → 월요일 휴무: 월 반차는 새 기준이 없어 그대로
+  let r = await patternPut(A, { schedule: week("09:00", "18:00", [0]) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(hm(mon), "09:00~14:00");
+  // 2) → 08~17 월~금: 월요일은 바꾸기 전 기준이 없었지만 새 기준이 있으니 새 시프트로
+  r = await patternPut(A, { schedule: week("08:00", "17:00") });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(hm(mon), "08:00~13:00");
+  assert.equal(hm(edited), "09:00~13:30");
+});
+
 test("이름·설명만 바꾸면 아무 일 없음", async () => {
   setupTwoOnA();
   const r1 = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00" });

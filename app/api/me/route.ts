@@ -81,6 +81,16 @@ export async function GET() {
     isAdmin,
     isCeo,
     isMapped: true,
-    isPerfSupervisor: employee.isActive ? await isPerfSupervisor(employee.id) : false,
+    isPerfSupervisor: employee.isActive ? await perfSupervisorOrFalse(employee.id) : false,
   });
+}
+
+/** 상급자 여부 — 조회가 실패해도 /api/me 전체를 실패시키지 않는다 (로그, false) */
+async function perfSupervisorOrFalse(employeeId: number): Promise<boolean> {
+  try {
+    return await isPerfSupervisor(employeeId);
+  } catch (e) {
+    console.error(`GET /api/me — 직원 #${employeeId} 성과 상급자 여부 조회 실패 (false 로 응답):`, e);
+    return false;
+  }
 }

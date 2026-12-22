@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type MutableRefObject, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { Loader2, MessageSquare, Pencil } from "lucide-react";
 import AutoTextarea from "@/components/performance/AutoTextarea";
 import PerfSheetForm from "@/components/performance/PerfSheetForm";
@@ -56,6 +56,13 @@ export default function PerfReviewerViewer({
   adminExtras?: ReactNode;
 }) {
   const [view, setView] = useState<SheetView>(sheet.final ? "final" : "draft");
+  // 다시 불러왔을 때 최종본이 새로 생겼거나 다시 제출됐으면 [최종] 보기로 (쓰던 의견은 그대로)
+  const finalAt = sheet.final?.submittedAt ?? null;
+  const [seenFinalAt, setSeenFinalAt] = useState(finalAt);
+  if (finalAt !== seenFinalAt) {
+    setSeenFinalAt(finalAt);
+    if (finalAt) setView("final");
+  }
   const mine = sheet.myFeedback;
   const isSup = mine !== undefined;
   const [text, setText] = useState<PerfFeedbackContent>(() => (mine ? sanitizeFeedback(mine.content) : EMPTY_FEEDBACK));
@@ -63,6 +70,16 @@ export default function PerfReviewerViewer({
   const [editingSent, setEditingSent] = useState(false);
   const [busy, setBusy] = useState<"" | "save" | "send">("");
   const [error, setError] = useState("");
+  // 글을 고친 횟수 — 저장하는 사이 더 쓴 글이 있으면 저장 뒤에도 '저장 안 함'으로 둔다
+  const editSeq = useRef(0);
+  // 저장이 끝났을 때 이 열람이 아직 열려 있는지 — dirtyRef 는 부모가 다음 열람과 같이 쓰므로, 닫힌 뒤에는 건드리지 않는다
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
 
   const sent = !!mine?.sentAt;
   const saved = mine ? mine.content : EMPTY_FEEDBACK;
@@ -75,11 +92,16 @@ export default function PerfReviewerViewer({
   const shown = shownView === "final" ? sheet.final : sheet.draft;
   const files = filesById(sheet.files);
 
-  const change = (part: PerfFeedbackPart, v: string) => setText((prev) => ({ ...prev, [part]: v }));
+  const change = (part: PerfFeedbackPart, v: string) => {
+    editSeq.current++;
+    dirtyRef.current = true;
+    setText((prev) => ({ ...prev, [part]: v }));
+  };
 
   const save = async (send: boolean) => {
     setBusy(send ? "send" : "save");
     setError("");
+    const seq = editSeq.current;
     try {
       const res = await fetch("/api/performance/sheets/feedback", {
         method: "PUT",
@@ -101,8 +123,11 @@ export default function PerfReviewerViewer({
         if (res.status === 409 && data.code === "stale") await onReloadSheet();
         return;
       }
-      dirtyRef.current = false;
-      setEditingSent(false);
+      // 저장을 누른 뒤 더 쓴 글은 저장되지 않았다 — 이동 확인이 그대로 묻게 둔다
+      if (alive.current && editSeq.current === seq) {
+        dirtyRef.current = false;
+        setEditingSent(false);
+      }
       showToast(
         data.event === "send"
           ? "검토 의견을 보냈습니다."
@@ -121,6 +146,8 @@ export default function PerfReviewerViewer({
   };
 
   const cancelEdit = () => {
+    editSeq.current++;
+    dirtyRef.current = false;
     setText(sanitizeFeedback(saved));
     setEditingSent(false);
     setError("");
