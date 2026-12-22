@@ -19,7 +19,7 @@ const TABS: { id: SubTab; label: string; icon: LucideIcon }[] = [
   { id: "policies", label: "정책 설정", icon: Settings },
   { id: "lookups", label: "코드 룩업", icon: Tag },
   { id: "notifications", label: "알림 설정", icon: Bell },
-  { id: "annual", label: "연차 정책", icon: CalendarDays },
+  { id: "annual", label: "연차 및 지각 정책", icon: CalendarDays },
   { id: "teamSchedule", label: "팀 일정 알림", icon: Users },
 ];
 
@@ -28,8 +28,8 @@ export default function SystemSettingsPage() {
 
   return (
     <div className="p-4 sm:p-6 space-y-4">
-      {/* 상단 탭 버튼 */}
-      <div className="bg-white rounded-2xl border border-gray-100 p-2 flex gap-1">
+      {/* 상단 탭 버튼 — 좁은 화면은 줄바꿈 없이 가로 스크롤 */}
+      <div className="bg-white rounded-2xl border border-gray-100 p-2 flex gap-1 overflow-x-auto">
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const isActive = active === tab.id;
@@ -37,7 +37,7 @@ export default function SystemSettingsPage() {
             <button
               key={tab.id}
               onClick={() => setActive(tab.id)}
-              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-xl transition-colors ${
+              className={`flex-1 shrink-0 whitespace-nowrap flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-xl transition-colors ${
                 isActive
                   ? "bg-blue-600 text-white font-semibold"
                   : "text-gray-700 hover:bg-gray-100"

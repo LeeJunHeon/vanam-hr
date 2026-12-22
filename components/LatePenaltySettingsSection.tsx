@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { Loader2, Save, Clock } from "lucide-react";
 import Toggle from "@/components/Toggle";
 
-// 시스템 설정 → 연차 정책 탭의 "지각 차감" 영역. GET/PUT /api/annual-leave/late-penalty (lib/late-penalty).
+// 시스템 설정 → 연차 및 지각 정책 탭의 "지각 차감" 영역. GET/PUT /api/annual-leave/late-penalty (lib/late-penalty).
 // 시간 규칙은 화면에서 시간 단위로 입력하고 분으로 저장한다.
 
 interface Form {

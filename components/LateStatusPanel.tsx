@@ -5,8 +5,8 @@ import { Loader2, ChevronDown, ChevronRight, Info } from "lucide-react";
 import LateDetailTable, { type LateDetailItem } from "@/components/LateDetailTable";
 import { fmtLateMinutes, fmtPenaltyDays, lateStatusLabel } from "@/lib/late-penalty-format";
 
-// 연차 관리 → "지각 현황" 탭. GET /api/annual-leave/late (연도별 직원 목록) + late/detail (펼친 내역).
-// 연도 선택·검색은 연차 관리 화면 헤더와 공용(props).
+// 연차 및 지각 관리 → "지각 현황" 탭. GET /api/annual-leave/late (연도별 직원 목록) + late/detail (펼친 내역).
+// 연도 선택·검색은 연차 및 지각 관리 화면 헤더와 공용(props).
 
 interface LateRow {
   employeeId: number;

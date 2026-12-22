@@ -158,10 +158,10 @@ export default function AnnualLeavePolicyPage() {
       <div>
         <h1 className="text-xl sm:text-2xl font-bold text-gray-900 flex items-center gap-2">
           <CalendarDays size={20} />
-          연차 정책
+          연차 및 지각 정책
         </h1>
         <p className="text-sm text-gray-500 mt-0.5">
-          연차 자동 부여 규칙을 설정합니다 (부여 기준 선택 가능)
+          연차 자동 부여 규칙과 지각 차감을 설정합니다
         </p>
       </div>
 

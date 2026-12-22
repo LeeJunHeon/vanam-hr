@@ -1,7 +1,7 @@
 // 잔여 연차 마이너스 알림 스윕 — aggregator 가 KST 08~20시에 한 시간에 한 번 POST /api/internal/sweep-leave-negative 로 부른다.
 //
 // 규칙:
-// - 대상: 연차 관리 목록과 같은 직원(listEmployeeLeaveBalances), 올해(KST 연도). 잔여는 그 계산 그대로(지각 차감 반영).
+// - 대상: 연차 및 지각 관리 목록과 같은 직원(listEmployeeLeaveBalances), 올해(KST 연도). 잔여는 그 계산 그대로(지각 차감 반영).
 // - 지각 차감 사용이 꺼져 있으면 아무것도 하지 않는다(알림도, 기록 정리도 하지 않음).
 // - 잔여 < 0 이고 기록(leave_negative_notice_log)이 없으면: 기록을 먼저 넣고(유일 제약으로 중복 차단) 알린다.
 //   발송이 실패해도 기록은 남기고 오류 로그만 남긴다.

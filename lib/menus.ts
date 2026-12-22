@@ -52,7 +52,7 @@ export const MENU_ITEMS: readonly MenuItem[] = [
   { id: "attendance-overview", label: "전체 근태 조회", icon: "BarChart3",   group: "관리자", adminOnly: true },
   { id: "work-hours",     label: "전체 근무시간 조회", icon: "Clock", sidebarIcon: "Timer", group: "관리자", adminOnly: true },
   { id: "schedule-overview",   label: "전체 일정 조회", icon: "CalendarDays", group: "관리자", adminOnly: true },
-  { id: "annual-leave",   label: "연차 관리",      icon: "CalendarCheck", group: "관리자", adminOnly: true },
+  { id: "annual-leave",   label: "연차 및 지각 관리", icon: "CalendarCheck", group: "관리자", adminOnly: true },
   { id: "performance-admin", label: "성과 관리",   icon: "Gauge", sidebarIcon: "TrendingUp", group: "관리자", adminOnly: true },
   { id: "employees",      label: "직원 관리",      icon: "Users",       group: "관리자", adminOnly: true },
   { id: "org",            label: "부서/직급",      icon: "Building2",   group: "관리자", adminOnly: true },

@@ -162,9 +162,9 @@ export default function AnnualLeavePage() {
       {/* 헤더 */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-gray-900">연차 관리</h1>
+          <h1 className="text-xl sm:text-2xl font-bold text-gray-900">연차 및 지각 관리</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            전 재직자의 연차 부여·사용·잔여 현황
+            전 재직자의 연차 부여·사용·잔여와 지각 현황
           </p>
         </div>
         <div className="flex items-center gap-2">

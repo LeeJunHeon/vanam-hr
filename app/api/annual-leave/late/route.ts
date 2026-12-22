@@ -5,7 +5,7 @@ import { getLatePenaltySettings } from "@/lib/late-penalty";
 
 export const dynamic = "force-dynamic";
 
-// GET /api/annual-leave/late?year=YYYY — 관리자용 연도별 지각 현황(재직자 전체, 연차 관리와 같은 대상·권한).
+// GET /api/annual-leave/late?year=YYYY — 관리자용 연도별 지각 현황(재직자 전체, 연차 및 지각 관리와 같은 대상·권한).
 // 직원마다: 지각 횟수·누적 분, 차감 대상 횟수·분, 차감 일수(횟수·시간·합계), 다음 차감까지, 잔여 연차(차감 반영).
 export async function GET(request: NextRequest) {
   const sessionR = await requireSession();

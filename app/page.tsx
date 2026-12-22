@@ -38,7 +38,7 @@ const PAGE_TITLES: Record<PageId, string> = {
   "attendance-overview": "전체 근태 조회",
   "work-hours": "전체 근무시간 조회",
   "schedule-overview": "전체 일정 조회",
-  "annual-leave": "연차 관리",
+  "annual-leave": "연차 및 지각 관리",
   employees: "직원 관리",
   org: "부서/직급",
   devices: "디바이스 관리",

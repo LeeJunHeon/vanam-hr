@@ -152,7 +152,7 @@ async function sumLeaveDaysInPeriod(
 }
 
 // [from, toExclusive) 기간과 겹치는 연차 사용의, 기간 안 근무일 × 차감계수 합.
-// 연차 관리와 같은 요청 필터·같은 근무일 판정을 쓴다.
+// 연차 및 지각 관리와 같은 요청 필터·같은 근무일 판정을 쓴다.
 export async function computeLeaveDaysInPeriod(
   employeeId: number,
   from: Date,
@@ -325,7 +325,7 @@ export interface EmployeeLeaveBalance {
   hasGrantRow: boolean;
 }
 
-// 재직자 전체(인사 전용 제외)의 연도별 연차 잔액 — 연차 관리(grants)·지각 현황이 같이 쓴다.
+// 재직자 전체(인사 전용 제외)의 연도별 연차 잔액 — 연차 및 지각 관리(grants)·지각 현황이 같이 쓴다.
 // 지각 차감은 직원 전체를 한 번에 읽는다(getLateSummaries). late 는 같은 계산의 지각 현황.
 export async function listEmployeeLeaveBalances(
   year: number
@@ -470,7 +470,7 @@ export async function checkLeaveRequest(
   for (const y of years) {
     if (y.amount <= 0) continue;
     if (y.granted <= 0) {
-      message = `${y.year}년 연차 부여가 0일입니다. 연차 관리에서 부여를 확인하세요.`;
+      message = `${y.year}년 연차 부여가 0일입니다. 연차 및 지각 관리에서 부여를 확인하세요.`;
       break;
     }
     if (y.availableAfter < 0) {
