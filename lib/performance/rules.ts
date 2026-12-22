@@ -283,6 +283,24 @@ export function effectiveSheetStatus(
 }
 
 /** 초안을 늦게 냈는지 — 처음 제출한 시각의 KST 날짜가 초안 마감일보다 뒤 */
+/**
+ * 최종 제출 표시 — 최종 제출 기록(submit·resubmit)이 2건 이상일 때만 "처음 시각, 마지막 시각 수정".
+ * 시각을 비교하지 않는다 (perf_sheets.submitted_at 과 기록 created_at 이 몇 ms 다를 수 있다).
+ * 반환한 firstSubmittedAt 이 submittedAt 과 같으면 화면은 수정 표시를 하지 않는다.
+ */
+export function finalSubmitTimes(
+  logs: { action: string; createdAt: string }[],
+  submittedAt: string | null
+): { firstSubmittedAt: string | null; editedAt: string | null } {
+  const finals = logs
+    .filter((l) => l.action === "submit" || l.action === "resubmit")
+    .map((l) => l.createdAt)
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  if (!submittedAt) return { firstSubmittedAt: null, editedAt: null };
+  if (finals.length < 2) return { firstSubmittedAt: submittedAt, editedAt: null };
+  return { firstSubmittedAt: finals[0], editedAt: submittedAt };
+}
+
 export function isLateDraft(draftSubmittedAt: string | null | undefined, draftEnd: string | null | undefined): boolean {
   return !!draftSubmittedAt && !!draftEnd && kstYmdOfIso(draftSubmittedAt) > draftEnd;
 }

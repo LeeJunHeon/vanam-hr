@@ -174,7 +174,7 @@ function LogSnapshotModal({ logId, info, onClose }: { logId: number; info?: Perf
 
   return (
     <div className="fixed inset-0 z-[55] flex items-center justify-center bg-black/40 p-4">
-      <div className="bg-white rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col">
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
           <div className="min-w-0">
             <h2 className="text-lg font-bold text-gray-900">{data ? data.label : "진행 기록"}</h2>

@@ -21,7 +21,8 @@ export async function GET() {
 }
 
 // PUT /api/performance/auto-settings — 자동 회차 생성 설정 저장 (회차는 만들지 않는다)
-// { enabled, deadlineWeek, deadlineWeekday, openDaysBefore, holidayMode, excludeEmployeeIds } → 저장된 설정(GET 과 같은 모양)
+// { enabled, deadlineWeek, deadlineWeekday, openDaysBefore, holidayMode, draftWeek, draftWeekday, draftHolidayMode, excludeEmployeeIds }
+//   → 저장된 설정(GET 과 같은 모양)
 export async function PUT(request: NextRequest) {
   try {
     const r = await requireAdmin();

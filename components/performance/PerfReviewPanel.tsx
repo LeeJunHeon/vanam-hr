@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type MutableRefObject } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { Loader2, Lock, RotateCcw } from "lucide-react";
 import PerfSheetForm from "@/components/performance/PerfSheetForm";
 import {
@@ -14,7 +14,11 @@ import {
 import { formatKstShort, reviewFinalizeBlockReason } from "@/lib/performance/rules";
 
 // 04 면담 및 평가 기록 패널 — 성과 관리 화면의 제출본 열람 아래. 관리자 전용 (직원 화면에는 쓰지 않는다).
-// 기록이 바뀌어 다시 불러오면 부모가 key 를 바꿔 새로 마운트한다 (편집 상태 초기화).
+// 부모는 직원·분기를 새로 열 때만 key 를 바꿔 새로 마운트한다. 저장 뒤·[다시 불러오기] 때는 review 만 바뀐다:
+//  - 저장하지 않은 글이 없으면 다시 불러온 기록으로 바꾼다.
+//  - 저장하지 않은 글이 있으면 그대로 둔다. 지우는 건 다른 관리자가 먼저 저장·확정해 409(conflict·finalized)가 난 뒤
+//    사용자가 [다시 불러오기]를 누를 때뿐이다.
+//  - 저장·확정에 보내는 baseUpdatedAt 은 그 글을 쓰기 시작할 때의 값 (다시 불러온 새 값을 쓰면 남이 그 사이 저장한 기록을 덮어쓴다).
 
 export interface PerfReviewData {
   content: PerfContent;
@@ -66,11 +70,41 @@ export default function PerfReviewPanel({
 }) {
   const [content, setContent] = useState<PerfContent>(() => initialContent(review, viewerName));
   const [dirty, setDirty] = useState(false);
+  // 지금 쓰는 글의 기준 — 저장하지 않은 글이 있는 동안에는 다시 불러와도 바꾸지 않는다
+  const [baseUpdatedAt, setBaseUpdatedAt] = useState<string | null>(review.updatedAt);
+  const [shownReview, setShownReview] = useState(review);
+  // 409(conflict·finalized) 뒤 [다시 불러오기] — 다음에 받은 기록으로 저장하지 않은 글을 바꾼다
+  const [discardOnReload, setDiscardOnReload] = useState(false);
+  // 입력할 때마다 올라가는 번호 — 저장 중에 더 쓴 글은 저장 완료로 보지 않는다
+  const editSeq = useRef(0);
   const [busy, setBusy] = useState<"" | "save" | "finalize" | "unfinalize">("");
   const [error, setError] = useState("");
   const [needsReload, setNeedsReload] = useState(false);
+  const [reloadCode, setReloadCode] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [serverErrors, setServerErrors] = useState<string[]>([]);
+
+  // 다시 불러온 기록 반영 (렌더 중 조정 — effect 로 한 번 더 그리지 않는다)
+  if (review !== shownReview) {
+    setShownReview(review);
+    if (!dirty || discardOnReload) {
+      setContent(initialContent(review, viewerName));
+      setBaseUpdatedAt(review.updatedAt);
+      setDirty(false);
+      setDiscardOnReload(false);
+    }
+  }
+
+  // 부모의 이동·창 닫기 확인은 이 패널의 dirty 로만 맞춘다
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty, dirtyRef]);
+  useEffect(
+    () => () => {
+      dirtyRef.current = false;
+    },
+    [dirtyRef]
+  );
 
   const finalized = !!review.finalizedAt;
   const finalizeBlocked = reviewFinalizeBlockReason(sheetStatus);
@@ -79,16 +113,19 @@ export default function PerfReviewPanel({
   const handleChange = (next: PerfContent) => {
     setContent(next);
     setDirty(true);
-    dirtyRef.current = true;
+    editSeq.current++;
+    dirtyRef.current = true; // effect 전에 이동해도 확인하도록 바로 맞춘다
   };
 
   /** 409 등 실패 응답 처리 */
-  const fail = (res: Response, data: { error?: string }, fallback: string) => {
+  const fail = (res: Response, data: { error?: string; code?: string }, fallback: string) => {
     setError(data.error ?? fallback);
     setNeedsReload(res.status === 409);
+    setReloadCode(res.status === 409 ? data.code ?? null : null);
   };
 
   const save = async () => {
+    const seq = editSeq.current;
     setBusy("save");
     setError("");
     setNeedsReload(false);
@@ -96,12 +133,13 @@ export default function PerfReviewPanel({
       const res = await fetch("/api/performance/sheets/review", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, content, baseUpdatedAt: review.updatedAt }),
+        body: JSON.stringify({ ...target, content, baseUpdatedAt }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return fail(res, data, "면담 기록을 저장하지 못했습니다.");
-      dirtyRef.current = false;
-      setDirty(false);
+      // 저장 중에 더 쓴 글이 있으면 그대로 '저장 안 함' — 기준은 방금 저장한 시각
+      if (editSeq.current === seq) setDirty(false);
+      else if (typeof data.updatedAt === "string") setBaseUpdatedAt(data.updatedAt);
       showToast("면담 기록을 저장했습니다.");
       await onChanged();
     } catch {
@@ -124,7 +162,7 @@ export default function PerfReviewPanel({
       const res = await fetch("/api/performance/sheets/review/finalize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, content, baseUpdatedAt: review.updatedAt, baseSubmittedAt: submittedAt }),
+        body: JSON.stringify({ ...target, content, baseUpdatedAt, baseSubmittedAt: submittedAt }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -135,7 +173,6 @@ export default function PerfReviewPanel({
         setConfirmOpen(false);
         return fail(res, data, "평가를 확정하지 못했습니다.");
       }
-      dirtyRef.current = false;
       setDirty(false);
       setConfirmOpen(false);
       showToast("평가를 확정했습니다.");
@@ -169,8 +206,13 @@ export default function PerfReviewPanel({
     }
   };
 
+  /** 409 뒤 [다시 불러오기] — 다른 관리자가 먼저 저장·확정했으면(conflict·finalized) 저장하지 않은 글을 버린다.
+   *  직원이 다시 제출한 경우(stale)는 04 글을 그대로 두고 제출본만 새로 본다 */
   const reload = () => {
-    dirtyRef.current = false;
+    if (reloadCode === "conflict" || reloadCode === "finalized") setDiscardOnReload(true);
+    setError("");
+    setNeedsReload(false);
+    setReloadCode(null);
     onReload();
   };
 
@@ -186,9 +228,14 @@ export default function PerfReviewPanel({
 
   return (
     <div className="border-t-2 border-dashed border-gray-200 pt-5 space-y-3">
+      {finalized && dirty && (
+        <p className="text-xs text-amber-700">
+          다른 관리자가 평가를 확정해 저장하지 않은 면담 기록은 화면에서 숨겼습니다. 확정을 취소하면 이어서 쓸 수 있습니다.
+        </p>
+      )}
       <PerfSheetForm
         form={PERF_REVIEW_FORM}
-        content={content}
+        content={finalized ? initialContent(review, viewerName) : content}
         onChange={finalized ? undefined : handleChange}
         readOnly={finalized}
         titleAside={aside}

@@ -12,6 +12,7 @@ import {
   parseYearQuarter,
   prevQuarter,
   quarterLabel,
+  finalSubmitTimes,
 } from "@/lib/performance/rules";
 import { loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
 import {
@@ -103,7 +104,7 @@ export async function GET(request: NextRequest) {
     const isTarget = cycle ? cycle.targetEmployeeIds.includes(employeeId) : false;
     const profile = pickProfile(sheet?.status, sheet?.profileSnapshot, currentProfile);
     const cv = cycle ? cycleView(cycle, todayYmd) : null;
-    const firstFinal = logs.find((l) => l.action === "submit" || l.action === "resubmit");
+    const finalTimes = finalSubmitTimes(logs, sheet?.submittedAt?.toISOString() ?? null);
 
     return NextResponse.json({
       label: quarterLabel(yq.year, yq.quarter),
@@ -123,7 +124,7 @@ export async function GET(request: NextRequest) {
         fileMetas
       ),
       submittedAt: sheet?.submittedAt?.toISOString() ?? null,
-      firstSubmittedAt: firstFinal?.createdAt ?? sheet?.submittedAt?.toISOString() ?? null,
+      firstSubmittedAt: finalTimes.firstSubmittedAt,
       revisionReason: sheet?.revisionReason ?? null,
       revisionRequestedAt: sheet?.revisionRequestedAt?.toISOString() ?? null,
       revisionRequestedByName:

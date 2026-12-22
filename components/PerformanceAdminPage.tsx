@@ -188,9 +188,10 @@ export default function PerformanceAdminPage() {
   const [sheetLoading, setSheetLoading] = useState(false);
   const [sheetError, setSheetError] = useState("");
   const sheetReq = useRef(0);
-  // 불러올 때마다 +1 — 04 패널을 새로 마운트해 편집 상태를 초기화
-  const [sheetVersion, setSheetVersion] = useState(0);
-  // 04 패널에 저장하지 않은 변경이 있는지 (이동·창 닫기 확인)
+  // 직원·분기를 새로 열 때만 +1 — 열람(검토 의견·04 패널)을 새로 만드는 key.
+  // 저장 뒤·[다시 불러오기]는 내용만 바꾸고 새로 만들지 않는다 (입력하던 글 유지)
+  const [openSeq, setOpenSeq] = useState(0);
+  // 04 패널에 저장하지 않은 변경이 있는지 (이동·창 닫기 확인) — PerfReviewPanel 이 자기 dirty 로만 맞춘다
   const reviewDirtyRef = useRef(false);
   // 보내거나 저장하지 않은 검토 의견이 있는지 (같은 확인 방식)
   const feedbackDirtyRef = useRef(false);
@@ -209,6 +210,10 @@ export default function PerformanceAdminPage() {
     setToast(msg);
     setTimeout(() => setToast(""), 2000);
   };
+  const showRefreshError = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(""), 3000);
+  }, []);
 
   const isAdmin = !!viewerInfo?.isAdmin;
   const isSupervisor = !!viewerInfo?.isSupervisor;
@@ -287,10 +292,11 @@ export default function PerformanceAdminPage() {
     showToast(r.view.enabled ? "자동 회차 생성을 켰습니다." : "자동 회차 생성을 껐습니다.");
   };
 
-  const loadSheet = useCallback(async (employeeId: number, year: number, quarter: number) => {
+  /** 성과 불러오기. refresh — 열어 둔 내용 다시 불러오기(저장 뒤 등): 실패해도 보던 내용과 입력하던 글을 그대로 둔다 */
+  const loadSheet = useCallback(async (employeeId: number, year: number, quarter: number, refresh = false) => {
     const req = ++sheetReq.current;
     setSheetLoading(true);
-    setSheetError("");
+    if (!refresh) setSheetError("");
     try {
       const res = await fetch(
         `/api/performance/sheets?employeeId=${employeeId}&year=${year}&quarter=${quarter}`,
@@ -299,19 +305,21 @@ export default function PerformanceAdminPage() {
       const data = await res.json().catch(() => ({}));
       if (req !== sheetReq.current) return;
       if (!res.ok) {
+        const msg = data.error ?? "성과를 불러오지 못했습니다.";
+        if (refresh) return showRefreshError(msg);
         setSheet(null);
-        setSheetError(data.error ?? "성과를 불러오지 못했습니다.");
+        setSheetError(msg);
         return;
       }
-      reviewDirtyRef.current = false;
       setSheet(data);
-      setSheetVersion((v) => v + 1);
     } catch {
-      if (req === sheetReq.current) setSheetError("네트워크 오류로 성과를 불러오지 못했습니다.");
+      if (req !== sheetReq.current) return;
+      if (refresh) showRefreshError("네트워크 오류로 성과를 다시 불러오지 못했습니다.");
+      else setSheetError("네트워크 오류로 성과를 불러오지 못했습니다.");
     } finally {
       if (req === sheetReq.current) setSheetLoading(false);
     }
-  }, []);
+  }, [showRefreshError]);
 
   // 처음 — 회차 목록(보는 사람 정보 포함) 뒤, 관리자면 자동 회차 설정
   useEffect(() => {
@@ -356,12 +364,14 @@ export default function PerformanceAdminPage() {
     if (!confirmLeave()) return;
     setViewEmpId(employeeId);
     setViewQuarter({ year: cycle.year, quarter: cycle.quarter });
+    setOpenSeq((n) => n + 1);
     const row = rows.find((r) => r.employeeId === employeeId);
+    // 새로 여는 열람은 받은 성과로만 그린다 — 이전 직원 성과로 먼저 그리면 그 글을 들고 '저장 안 함'으로 보인다
+    setSheet(null);
     if (row?.hasSubmitted) {
       loadSheet(employeeId, cycle.year, cycle.quarter);
     } else {
       sheetReq.current++;
-      setSheet(null);
       setSheetLoading(false);
       setSheetError("");
     }
@@ -386,6 +396,8 @@ export default function PerformanceAdminPage() {
     if (!h) return;
     if (!confirmLeave()) return;
     setViewQuarter({ year: h.year, quarter: h.quarter });
+    setOpenSeq((n) => n + 1);
+    setSheet(null);
     loadSheet(viewEmpId, h.year, h.quarter);
   };
 
@@ -396,7 +408,7 @@ export default function PerformanceAdminPage() {
   const afterReviewChange = async () => {
     const tasks: Promise<unknown>[] = [];
     if (cycleId != null) tasks.push(loadRows(cycleId));
-    if (viewEmpId != null && viewQuarter) tasks.push(loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter));
+    if (viewEmpId != null && viewQuarter) tasks.push(loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true));
     await Promise.all(tasks);
   };
 
@@ -404,12 +416,13 @@ export default function PerformanceAdminPage() {
     setRevisionOpen(false);
     showToast("수정을 요청했습니다.");
     if (cycleId != null) await loadRows(cycleId);
-    if (viewEmpId != null && viewQuarter) await loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter);
+    if (viewEmpId != null && viewQuarter) await loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true);
     loadCycles(cycleId);
   };
 
-  // ── 열람 패널 (데스크톱 오른쪽 / 모바일 전체 화면) ──
-  const renderViewer = (mobile: boolean) => {
+  // ── 열람 패널 — 한 번만 그린다. 배치는 CSS 로: lg 이상은 오른쪽 칸, 좁은 화면은 직원을 골랐을 때 전체 화면.
+  // (두 벌 그리면 숨은 쪽이 옛 글을 들고 '저장 안 함'을 알리고, 폭을 JS 로 재서 나누면 창 크기를 바꿀 때 입력이 사라진다)
+  const renderViewer = () => {
     if (viewEmpId == null || !viewRow) {
       return (
         <div className="h-full flex items-center justify-center text-sm text-gray-400 py-16">
@@ -445,7 +458,7 @@ export default function PerformanceAdminPage() {
             ))}
           {sheet.review && sheet.final && (
             <PerfReviewPanel
-              key={sheetVersion}
+              key={openSeq}
               employeeId={viewEmpId}
               year={viewQuarter.year}
               quarter={viewQuarter.quarter}
@@ -455,7 +468,7 @@ export default function PerformanceAdminPage() {
               viewerName={sheet.viewerName ?? ""}
               dirtyRef={reviewDirtyRef}
               onChanged={afterReviewChange}
-              onReload={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter)}
+              onReload={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true)}
               showToast={showToast}
             />
           )}
@@ -487,11 +500,9 @@ export default function PerformanceAdminPage() {
               </button>
             </>
           )}
-          {mobile && (
-            <button onClick={closeViewer} className="p-1.5 text-gray-400 hover:text-gray-700" aria-label="닫기">
-              <X size={20} />
-            </button>
-          )}
+          <button onClick={closeViewer} className="lg:hidden p-1.5 text-gray-400 hover:text-gray-700" aria-label="닫기">
+            <X size={20} />
+          </button>
         </div>
 
         {!viewRow.hasSubmitted ? (
@@ -526,13 +537,13 @@ export default function PerformanceAdminPage() {
                 </div>
               )}
               <PerfReviewerViewer
-                key={`${viewEmpId}-${quarterKey(viewQuarter.year, viewQuarter.quarter)}`}
+                key={openSeq}
                 sheet={sheet}
                 employeeId={viewEmpId}
                 year={viewQuarter.year}
                 quarter={viewQuarter.quarter}
                 dirtyRef={feedbackDirtyRef}
-                onReloadSheet={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter)}
+                onReloadSheet={() => loadSheet(viewEmpId, viewQuarter.year, viewQuarter.quarter, true)}
                 onFeedbackSaved={afterReviewChange}
                 showToast={showToast}
                 adminExtras={adminExtras}
@@ -629,7 +640,12 @@ export default function PerformanceAdminPage() {
             label="자동 회차 생성"
           />
           <span className="text-sm font-semibold text-gray-900">자동 회차 생성</span>
-          <span className={`flex-1 min-w-0 text-sm ${autoText?.error ? "text-rose-600" : "text-gray-500"}`}>
+          {/* sm 미만: 문구는 다음 줄 전체 너비 (좁은 칸에 세로로 늘어서지 않게) */}
+          <span
+            className={`order-last w-full sm:order-none sm:w-auto sm:flex-1 min-w-0 text-sm ${
+              autoText?.error ? "text-rose-600" : "text-gray-500"
+            }`}
+          >
             {autoText && !loading
               ? autoText.text
               : autoLoading || loading
@@ -747,16 +763,15 @@ export default function PerformanceAdminPage() {
             )}
           </div>
 
-          {/* 열람 — 데스크톱 */}
-          <div className="hidden lg:block min-w-0 bg-white rounded-2xl border border-gray-100 p-5 min-h-[300px]">
-            {renderViewer(false)}
+          {/* 열람 — 좁은 화면: 직원을 골랐을 때만 전체 화면 / lg 이상: 오른쪽 칸 */}
+          <div
+            className={`${
+              viewEmpId != null ? "fixed inset-0 z-50 overflow-y-auto p-4" : "hidden"
+            } bg-white lg:static lg:z-auto lg:block lg:overflow-visible lg:min-w-0 lg:rounded-2xl lg:border lg:border-gray-100 lg:p-5 lg:min-h-[300px]`}
+          >
+            {renderViewer()}
           </div>
         </div>
-      )}
-
-      {/* 열람 — 모바일 전체 화면 */}
-      {viewEmpId != null && (
-        <div className="lg:hidden fixed inset-0 z-50 bg-white overflow-y-auto p-4">{renderViewer(true)}</div>
       )}
 
       {autoModal && auto && (

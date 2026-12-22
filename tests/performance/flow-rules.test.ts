@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  finalSubmitTimes,
   FEEDBACK_NOT_SUPERVISOR,
   FINAL_NEEDS_DRAFT,
   SUBMITTED_LOCKED_REASON,
@@ -326,4 +327,30 @@ test("회차 날짜 검사 — 시작 ≤ 초안 < 최종, 새 회차는 초안 
     checkCycleDates({ ...CYCLE, draftEnd: "2026-12-24" }, { draftRequired: true }),
     "초안 마감은 제출 시작일보다 빠를 수 없습니다."
   );
+});
+
+test("최종 제출 수정 표시 — 시각이 아니라 최종 제출 기록 건수로 판단", () => {
+  const submittedAt = "2027-01-05T02:00:00.000Z";
+  // 한 번 제출 — 기록 시각이 submitted_at 보다 몇 ms 늦어도 수정 아님
+  const once = finalSubmitTimes(
+    [
+      { action: "draft_submit", createdAt: "2026-12-20T01:00:00.000Z" },
+      { action: "feedback_send", createdAt: "2026-12-22T01:00:00.000Z" },
+      { action: "submit", createdAt: "2027-01-05T02:00:00.004Z" },
+    ],
+    submittedAt
+  );
+  assert.deepEqual(once, { firstSubmittedAt: submittedAt, editedAt: null });
+  // 두 번 제출(수정 요청 뒤 다시 제출) — 처음 시각, 마지막 시각 수정 (기록 순서가 섞여 있어도)
+  const twice = finalSubmitTimes(
+    [
+      { action: "resubmit", createdAt: "2027-01-05T02:00:00.007Z" },
+      { action: "submit", createdAt: "2027-01-03T09:00:00.003Z" },
+    ],
+    submittedAt
+  );
+  assert.deepEqual(twice, { firstSubmittedAt: "2027-01-03T09:00:00.003Z", editedAt: submittedAt });
+  // 제출 전 / 기록이 없는 옛 자료
+  assert.deepEqual(finalSubmitTimes([], null), { firstSubmittedAt: null, editedAt: null });
+  assert.deepEqual(finalSubmitTimes([], submittedAt), { firstSubmittedAt: submittedAt, editedAt: null });
 });

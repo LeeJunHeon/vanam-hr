@@ -33,6 +33,7 @@ import {
   type PerfViewer,
   type SheetStatus,
   type YearQuarter,
+  finalSubmitTimes,
 } from "@/lib/performance/rules";
 import {
   SHEET_SNAPSHOT_ACTIONS,
@@ -118,14 +119,13 @@ export async function loadSentFeedbacks(sheetId: number): Promise<PerfFeedbackVi
   }));
 }
 
-/** 첫 최종 제출 시각 — 다시 제출했으면 submitted_at(마지막)과 다르다 */
-async function firstFinalAt(sheetId: number): Promise<string | null> {
-  const first = await prisma.perfSheetLog.findFirst({
+/** 최종 제출 기록(submit·resubmit) — 처음 시각·수정 표시는 finalSubmitTimes 가 정한다 */
+async function finalSubmitLogs(sheetId: number): Promise<{ action: string; createdAt: string }[]> {
+  const rows = await prisma.perfSheetLog.findMany({
     where: { sheetId, action: { in: ["submit", "resubmit"] } },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    select: { createdAt: true },
+    select: { action: true, createdAt: true },
   });
-  return first?.createdAt.toISOString() ?? null;
+  return rows.map((r) => ({ action: r.action, createdAt: r.createdAt.toISOString() }));
 }
 
 /** 화면이 보던 초안 버전 — 다시 제출하면 바뀐다 */
@@ -261,8 +261,9 @@ export async function submitSheet(
           : sheet?.status === "revision" || sheet?.status === "submitted"
             ? "resubmit"
             : "submit";
+      // 기록 시각도 성과표에 쓴 시각과 같게
       await tx.perfSheetLog.create({
-        data: { sheetId, action, actorEmployeeId: employeeId, snapshot: json },
+        data: { sheetId, action, actorEmployeeId: employeeId, snapshot: json, createdAt: now },
       });
       return {
         kind: "ok",
@@ -390,6 +391,7 @@ export async function saveFeedback(
           action: event === "send" ? "feedback_send" : "feedback_edit",
           actorEmployeeId: supervisorId,
           snapshot: json,
+          createdAt: now, // 의견에 쓴 시각과 같게
         },
       });
     }
@@ -481,7 +483,7 @@ export async function loadReviewerSheet(
   const isSup = isCurrentSupervisorOf(viewer, employeeId);
   const audience: PerfLogAudience = isAdmin ? "admin" : "supervisor";
 
-  const [cycle, supervisors, feedbacks, mine, logs, fileMetas, history, firstAt, names] = await Promise.all([
+  const [cycle, supervisors, feedbacks, mine, logs, fileMetas, history, finalLogs, names] = await Promise.all([
     prisma.perfCycle.findUnique({ where: { year_quarter: yq } }),
     loadSupervisorsOf(employeeId),
     loadSentFeedbacks(sheet.id),
@@ -497,7 +499,7 @@ export async function loadReviewerSheet(
       orderBy: [{ year: "desc" }, { quarter: "desc" }],
       select: { year: true, quarter: true },
     }),
-    sheet.submittedAt ? firstFinalAt(sheet.id) : Promise.resolve(null),
+    sheet.submittedAt ? finalSubmitLogs(sheet.id) : Promise.resolve([]),
     loadEmployeeNames(
       [employeeId, sheet.revisionRequestedById, sheet.reviewUpdatedById, sheet.reviewFinalizedById, viewer.employeeId].filter(
         (x): x is number => x != null
@@ -546,7 +548,8 @@ export async function loadReviewerSheet(
         ? {
             content: finalContent,
             submittedAt: sheet.submittedAt.toISOString(),
-            firstSubmittedAt: firstAt ?? sheet.submittedAt.toISOString(),
+            firstSubmittedAt:
+              finalSubmitTimes(finalLogs, sheet.submittedAt.toISOString()).firstSubmittedAt ?? sheet.submittedAt.toISOString(),
           }
         : null,
     files,

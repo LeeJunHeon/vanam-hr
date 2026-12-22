@@ -340,7 +340,21 @@ test("최종 제출 — 의견 안 쓴 상급자가 있어도 된다, 마감 전
   assert.deepEqual(sent.map((n) => [n.type, n.employeeIds]), [["perf_final", [SUP, SUP2]]]);
   // profile_snapshot 에 상급자 이름
   assert.equal((db.tables.perfSheet[0].profileSnapshot as Record<string, string>).supervisor, "SONG, HAN");
+  // 기록 시각은 성과표 submitted_at 과 같게 남긴다
+  const firstAt = (db.tables.perfSheet[0].submittedAt as Date).toISOString();
+  const submitLog = db.tables.perfSheetLog.find((l) => l.action === "submit")!;
+  assert.equal((submitLog.createdAt as Date).toISOString(), firstAt);
+  // 예전 자료처럼 기록이 몇 ms 늦어도 한 번 제출이면 수정 표시 없음 (firstSubmittedAt == submittedAt)
+  submitLog.createdAt = new Date(Date.parse(firstAt) + 4);
+  as(SUP);
+  const v1 = await view(A);
+  const f1 = v1.body.final as { firstSubmittedAt: string; submittedAt: string };
+  assert.deepEqual([f1.firstSubmittedAt, f1.submittedAt], [firstAt, firstAt]);
+  as(A);
+  const m1 = await mine();
+  assert.deepEqual([m1.body.firstSubmittedAt, m1.body.submittedAt], [firstAt, firstAt]);
   // 마감 전 — 고쳐서 다시 제출 (자동 저장도 된다)
+  setNow("2026-12-28T15:00:00");
   assert.equal((await call(mySheetPut, "PUT", { ...yq, content: { ...content, reflection: { a: 1 } } })).status, 200);
   const before = db.tables.perfSheet[0].submittedContent;
   assert.deepEqual(db.tables.perfSheet[0].submittedContent, before); // 다시 제출 전까지 이전 제출본 유효
@@ -348,6 +362,17 @@ test("최종 제출 — 의견 안 쓴 상급자가 있어도 된다, 마감 전
   assert.equal((await final(content)).status, 200);
   assert.equal(sent.length, 0);
   assert.deepEqual(db.tables.perfSheetLog.map((l) => l.action), ["draft_submit", "submit", "resubmit"]);
+  // 두 번 제출 — 처음 시각(기록), 마지막 시각 수정
+  const lastAt = (db.tables.perfSheet[0].submittedAt as Date).toISOString();
+  assert.notEqual(lastAt, firstAt);
+  as(SUP);
+  const v2 = await view(A);
+  const f2 = v2.body.final as { firstSubmittedAt: string; submittedAt: string };
+  const loggedAt = (submitLog.createdAt as Date).toISOString();
+  assert.deepEqual([f2.firstSubmittedAt, f2.submittedAt], [loggedAt, lastAt]);
+  as(A);
+  const m2 = await mine();
+  assert.deepEqual([m2.body.firstSubmittedAt, m2.body.submittedAt], [loggedAt, lastAt]);
   // 마감 뒤에는 잠긴다
   setNow("2027-01-09T09:00:00");
   assert.equal((await final(content)).status, 409);
