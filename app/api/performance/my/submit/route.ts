@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth-helpers";
-import { checkQuarter, parsePerfSheetBase, parseYearQuarter } from "@/lib/performance/rules";
+import {
+  PERF_ACCOUNT_MISMATCH,
+  checkQuarter,
+  isOtherAccount,
+  parseBaseContentVersions,
+  parsePerfSheetBase,
+  parseYearQuarter,
+} from "@/lib/performance/rules";
 import {
   cleanupSheetFiles,
   loadStartQuarter,
@@ -24,6 +31,10 @@ export async function POST(request: NextRequest) {
     const { employeeId } = empR;
 
     const body = await request.json().catch(() => ({}));
+    // 같은 브라우저에서 다른 사람이 로그인한 뒤의 옛 창 — 다른 처리보다 먼저 막는다
+    if (isOtherAccount(body?.employeeId, employeeId)) {
+      return NextResponse.json({ error: PERF_ACCOUNT_MISMATCH, code: "account" }, { status: 409 });
+    }
     const yq = parseYearQuarter(body?.year, body?.quarter);
     if (!yq) {
       return NextResponse.json({ error: "연도와 분기가 올바르지 않습니다." }, { status: 400 });
@@ -32,7 +43,15 @@ export async function POST(request: NextRequest) {
     const quarterError = checkQuarter(yq, todayYmd, await loadStartQuarter());
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
 
-    const result = await submitSheet("final", employeeId, yq, body?.content, todayYmd, parsePerfSheetBase(body));
+    const result = await submitSheet(
+      "final",
+      employeeId,
+      yq,
+      body?.content,
+      todayYmd,
+      parsePerfSheetBase(body),
+      parseBaseContentVersions(body)
+    );
     if (result.kind === "conflict") {
       return NextResponse.json({ error: result.error, ...(result.code ? { code: result.code } : {}) }, { status: 409 });
     }

@@ -284,9 +284,33 @@ export function effectiveSheetStatus(
 
 // ── 예전에 열어 둔 창의 저장·제출 막기 ──
 
-/** 다른 창·기기에서 제출했거나 수정 요청이 와서 이 창이 보던 성과표가 바뀐 경우 (409, code "stale") */
+/** 다른 창·기기에서 저장·제출했거나 수정 요청이 와서 이 창이 보던 성과표가 바뀐 경우 (409, code "stale") */
 export const PERF_SHEET_STALE =
-  "다른 창이나 기기에서 제출했거나 수정 요청이 왔습니다. 이 창에서 방금 쓴 내용은 저장되지 않았습니다.";
+  "다른 창이나 기기에서 저장·제출했거나 수정 요청이 왔습니다. 이 창에서 방금 쓴 내용은 저장되지 않았습니다.";
+
+/** 같은 브라우저에서 다른 사람이 로그인한 뒤 옛 창이 보낸 요청 (409, code "account") */
+export const PERF_ACCOUNT_MISMATCH = "다른 계정으로 로그인되어 있어 저장하지 않았습니다. 화면을 새로고침해 주세요.";
+
+/**
+ * 화면이 보낸 직원 id(employeeId·viewerEmployeeId)가 세션의 직원과 다른지.
+ * 값이 없으면(null·undefined·빈 문자열 — 예전 화면) 비교하지 않는다. 폼 데이터의 문자열 숫자도 받는다.
+ * 세션에 직원이 연결되어 있지 않은데 값이 왔으면 다른 계정이다.
+ */
+export function isOtherAccount(raw: unknown, sessionEmployeeId: number | null): boolean {
+  if (raw == null || raw === "") return false;
+  return Number(raw) !== sessionEmployeeId;
+}
+
+/**
+ * 요청 본문의 baseContentVersions — 이 창이 아는 작성 중 내용의 버전(contentVersion) 목록.
+ * 키가 없거나 배열이 아니면 null(예전 화면, 비교하지 않는다). 문자열만 남긴다.
+ */
+export function parseBaseContentVersions(body: unknown): string[] | null {
+  if (!body || typeof body !== "object") return null;
+  const v = (body as Record<string, unknown>).baseContentVersions;
+  if (!Array.isArray(v)) return null;
+  return v.filter((x): x is string => typeof x === "string");
+}
 
 /**
  * 화면이 GET 으로 받은 성과표 버전 — 자동 저장·제출 요청에 함께 보낸다.

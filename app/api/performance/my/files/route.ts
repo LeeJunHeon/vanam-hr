@@ -9,7 +9,13 @@ import {
   sanitizeFileName,
 } from "@/lib/performance/files";
 import { PERF_FORM_VERSION } from "@/lib/performance/form";
-import { checkQuarter, getSheetAccess, parseYearQuarter } from "@/lib/performance/rules";
+import {
+  PERF_ACCOUNT_MISMATCH,
+  checkQuarter,
+  getSheetAccess,
+  isOtherAccount,
+  parseYearQuarter,
+} from "@/lib/performance/rules";
 import {
   PERF_FILE_META_SELECT,
   cycleDates,
@@ -21,7 +27,8 @@ import {
 
 export const dynamic = "force-dynamic";
 
-// POST /api/performance/my/files — 증빙 파일 올리기 (multipart: year, quarter, file)
+// POST /api/performance/my/files — 증빙 파일 올리기 (multipart: year, quarter, file, employeeId?)
+// employeeId 가 세션의 직원과 다르면 409 code "account" (성과표 행도 파일도 만들지 않는다)
 // 칸 값에 id 를 넣는 것은 화면이 한다(자동 저장). 어디에도 쓰이지 않는 파일은 저장·제출 때 서버가 정리한다.
 export async function POST(request: NextRequest) {
   try {
@@ -43,6 +50,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // 같은 브라우저에서 다른 사람이 로그인한 뒤의 옛 창 — 다른 처리보다 먼저 막는다
+    if (isOtherAccount(form.get("employeeId"), employeeId)) {
+      return NextResponse.json({ error: PERF_ACCOUNT_MISMATCH, code: "account" }, { status: 409 });
+    }
     const yq = parseYearQuarter(form.get("year"), form.get("quarter"));
     if (!yq) return NextResponse.json({ error: "연도와 분기가 올바르지 않습니다." }, { status: 400 });
     const todayYmd = perfTodayYmd();

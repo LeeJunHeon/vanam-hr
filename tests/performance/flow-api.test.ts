@@ -5,7 +5,14 @@ import { test, mock, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import type { NextRequest } from "next/server";
 import { createFakeDb } from "./fake-db";
-import { PERF_FORM, formSections, validateForSubmit, type PerfContent, type PerfRow } from "@/lib/performance/form";
+import {
+  PERF_FORM,
+  contentVersion,
+  formSections,
+  validateForSubmit,
+  type PerfContent,
+  type PerfRow,
+} from "@/lib/performance/form";
 import { FEEDBACK_NOT_SUPERVISOR, FINAL_NEEDS_DRAFT } from "@/lib/performance/rules";
 
 const db = createFakeDb();
@@ -38,6 +45,7 @@ const { GET: supervisorsGet, PUT: supervisorsPut } = await import("@/app/api/per
 const { GET: meGet } = await import("@/app/api/me/route");
 const { GET: portalMenusGet } = await import("@/app/api/portal-menus/route");
 const { POST: revisionPost } = await import("@/app/api/performance/sheets/request-revision/route");
+const { POST: filesPost } = await import("@/app/api/performance/my/files/route");
 
 // ── 사람 ──
 const CEO = 1; // 관리자, 상급자 아님
@@ -690,6 +698,135 @@ test("같은 창 — 쓰기 → 초안 → 최종 제출 → [수정하기] 자�
   assert.equal(f2.status, 200, JSON.stringify(f2.body));
   // 다시 불러온 값도 화면이 바꿔 둔 값과 같다
   assert.deepEqual(await windowBase(), { ...win, baseSubmittedAt: f2.body.submittedAt as string });
+});
+
+// ── 작성 중 내용의 버전 (옛 창이 새 글을 덮지 않게) ──
+const dept = () => (db.tables.perfSheet[0].content as { basic: { department: string } }).basic.department;
+const putWith = (content: PerfContent, extra: Record<string, unknown>) => call(mySheetPut, "PUT", { ...yq, content, ...extra });
+
+test("내용 버전 — 옛 버전을 아는 창의 자동 저장·초안·최종 제출은 409 stale, 내용 그대로 / 아는 버전이면 저장 / 키가 없으면 저장", async () => {
+  as(A);
+  const first = await mine();
+  assert.equal(first.body.employeeId, A);
+  const v0 = first.body.contentVersion as string;
+  assert.equal(v0, contentVersion({})); // 성과표가 없으면 빈 내용의 버전
+  // 회사 창: 처음 저장 (행이 없으면 비교하지 않는다)
+  const office = [v0];
+  const c1 = { basic: { department: "회사" } };
+  office.push(contentVersion(c1));
+  const s1 = await putWith(c1, { baseContentVersions: office });
+  assert.equal(s1.status, 200, JSON.stringify(s1.body));
+  assert.equal(s1.body.contentVersion, contentVersion(c1));
+  // 집 창: 불러와 이어 쓴다
+  setNow("2026-12-28T20:00:00");
+  const home = await mine();
+  assert.equal(home.body.contentVersion, contentVersion(c1));
+  const c2 = { basic: { department: "집에서 쓴 긴 글" } };
+  const s2 = await putWith(c2, { baseContentVersions: [home.body.contentVersion, contentVersion(c2)] });
+  assert.equal(s2.status, 200, JSON.stringify(s2.body));
+  const before = JSON.stringify(db.tables.perfSheet[0]);
+  const logs = db.tables.perfSheetLog.length;
+
+  // 다음 날 회사 창에 한 글자 — 막고, 지금 버전을 알려 준다
+  setNow("2026-12-29T09:00:00");
+  const c3 = { basic: { department: "회사!" } };
+  const put = await putWith(c3, { baseContentVersions: [...office, contentVersion(c3)] });
+  assert.deepEqual([put.status, put.body.code, put.body.contentVersion], [409, "stale", contentVersion(c2)]);
+  const d = await call(draftPost, "POST", { ...yq, content: c3, baseContentVersions: office });
+  assert.deepEqual([d.status, d.body.code], [409, "stale"]);
+  const f = await call(submitPost, "POST", { ...yq, content: fullContent(), baseContentVersions: office });
+  assert.deepEqual([f.status, f.body.code], [409, "stale"]);
+  assert.equal(JSON.stringify(db.tables.perfSheet[0]), before);
+  assert.equal(db.tables.perfSheetLog.length, logs);
+  assert.equal(dept(), "집에서 쓴 긴 글");
+
+  // 그 버전을 아는 창(다시 불러온 창, 또는 탭을 숨길 때 먼저 저장한 창)은 저장된다
+  const ok = await putWith(c3, { baseContentVersions: [...office, contentVersion(c2)] });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(dept(), "회사!");
+  // 앞뒤 공백만 다른 내용도 같은 버전
+  const ok2 = await putWith({ basic: { department: " 회사2 " } }, { baseContentVersions: [contentVersion({ basic: { department: "회사!  " } })] });
+  assert.equal(ok2.status, 200, JSON.stringify(ok2.body));
+  // 키가 없거나 배열이 아니면 비교하지 않는다 (예전 화면)
+  assert.equal((await putWith({ basic: { department: "키 없음" } }, {})).status, 200);
+  assert.equal(dept(), "키 없음");
+  assert.equal((await putWith({ basic: { department: "배열 아님" } }, { baseContentVersions: "x" })).status, 200);
+  assert.equal(dept(), "배열 아님");
+  // 아는 버전이면 초안 제출도 된다
+  const dr = await call(draftPost, "POST", { ...yq, content: c2, baseContentVersions: [contentVersion({ basic: { department: "배열 아님" } })] });
+  assert.equal(dr.status, 200, JSON.stringify(dr.body));
+});
+
+test("다른 계정 — 옛 창이 보낸 employeeId 가 세션과 다르면 409 account, 성과표 행·파일을 만들지 않는다", async () => {
+  as(B); // 같은 브라우저에서 B 로 로그인한 뒤, A 의 창이 보낸 요청
+  const put = await putWith(PARTIAL, { employeeId: A });
+  assert.deepEqual([put.status, put.body.code], [409, "account"]);
+  assert.equal(put.body.error, "다른 계정으로 로그인되어 있어 저장하지 않았습니다. 화면을 새로고침해 주세요.");
+  const d = await call(draftPost, "POST", { ...yq, content: PARTIAL, employeeId: A });
+  assert.deepEqual([d.status, d.body.code], [409, "account"]);
+  const f = await call(submitPost, "POST", { ...yq, content: fullContent(), employeeId: A });
+  assert.deepEqual([f.status, f.body.code], [409, "account"]);
+  const form = new FormData();
+  form.set("year", "2026");
+  form.set("quarter", "4");
+  form.set("employeeId", String(A));
+  form.set("file", new File([new Uint8Array([1, 2, 3])], "a.pdf", { type: "application/pdf" }));
+  const fileRes = await filesPost(new Request("http://localhost/api/x", { method: "POST", body: form }) as unknown as NextRequest);
+  assert.equal(fileRes.status, 409);
+  assert.equal((await fileRes.json()).code, "account");
+  assert.equal(db.tables.perfSheet.length, 0);
+  assert.equal(db.tables.perfFile.length, 0);
+  // 자기 id 를 보내면 그대로 된다
+  assert.equal((await putWith(PARTIAL, { employeeId: B })).status, 200);
+  const form2 = new FormData();
+  form2.set("year", "2026");
+  form2.set("quarter", "4");
+  form2.set("employeeId", String(B));
+  form2.set("file", new File([new Uint8Array([1, 2, 3])], "a.pdf", { type: "application/pdf" }));
+  const ok = await filesPost(new Request("http://localhost/api/x", { method: "POST", body: form2 }) as unknown as NextRequest);
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.equal(db.tables.perfFile.length, 1);
+});
+
+test("검토 의견 — 같은 상급자의 옛 창은 409 conflict(지금 의견을 준다), 같은 글이면 막지 않음, 다른 viewerEmployeeId 는 409", async () => {
+  as(A);
+  await draft(PARTIAL);
+  as(SUP);
+  const v = await view(A);
+  assert.equal(v.body.viewerEmployeeId, SUP);
+  assert.equal(v.body.myFeedback, null);
+  const put = (content: Record<string, string>, baseFeedbackAt: string | null, extra: Record<string, unknown> = {}) =>
+    call(feedbackPut, "PUT", { employeeId: A, ...yq, content, send: false, ...baseOf(v), baseFeedbackAt, ...extra });
+  // PC 창에서 임시 저장
+  const pc = await put({ goalsAndResults: "PC 의견" }, null);
+  assert.equal(pc.status, 200, JSON.stringify(pc.body));
+  const pcAt = (pc.body.feedback as { updatedAt: string }).updatedAt;
+  // 그 전에 열어 둔 휴대폰 창(의견 없음을 보던 창)의 저장은 막는다
+  setNow("2026-12-28T10:30:00");
+  const phone = await put({ goalsAndResults: "휴대폰 의견" }, null);
+  assert.deepEqual([phone.status, phone.body.code], [409, "conflict"]);
+  assert.equal(
+    phone.body.error,
+    "다른 창이나 기기에서 저장한 내 의견이 있습니다. 필요하면 쓰던 글을 복사한 뒤 저장된 의견을 불러와 주세요."
+  );
+  const cur = phone.body.feedback as { content: Record<string, string>; updatedAt: string; sentAt: null; editedAt: null };
+  assert.deepEqual([cur.content.goalsAndResults, cur.updatedAt, cur.sentAt, cur.editedAt], ["PC 의견", pcAt, null, null]);
+  assert.equal((db.tables.perfFeedback[0].content as Record<string, string>).goalsAndResults, "PC 의견");
+  // 같은 글이면 막지 않는다 (그대로 돌려준다)
+  const same = await put({ goalsAndResults: "PC 의견 " }, null);
+  assert.deepEqual([same.status, same.body.changed], [200, false]);
+  // 지금 버전을 아는 창은 저장된다
+  const next = await put({ goalsAndResults: "고친 의견" }, pcAt);
+  assert.equal(next.status, 200, JSON.stringify(next.body));
+  assert.equal((db.tables.perfFeedback[0].content as Record<string, string>).goalsAndResults, "고친 의견");
+  // 키가 없으면 비교하지 않는다 (예전 화면)
+  const legacy = await feedback(A, { goalsAndResults: "예전 화면" }, false, baseOf(v));
+  assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
+  // 같은 브라우저에서 다른 상급자로 로그인한 뒤의 옛 창
+  as(SUP2);
+  const other = await put({ goalsAndResults: "SUP 창에서 쓴 글" }, null, { viewerEmployeeId: SUP });
+  assert.deepEqual([other.status, other.body.code], [409, "account"]);
+  assert.equal(db.tables.perfFeedback.filter((x) => x.supervisorId === SUP2).length, 0);
 });
 
 test("/api/me — 상급자 여부 조회가 실패해도 200, isPerfSupervisor false", async () => {

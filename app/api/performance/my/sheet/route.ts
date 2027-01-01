@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@/app/generated/prisma/client";
 import { requireSession } from "@/lib/auth-helpers";
-import { PERF_FORM_VERSION, extractPrevious, hasAnyContent, sanitizeContent } from "@/lib/performance/form";
+import { PERF_FORM_VERSION, contentVersion, extractPrevious, hasAnyContent, sanitizeContent } from "@/lib/performance/form";
 import {
   checkQuarter,
   compareQuarter,
@@ -16,8 +16,11 @@ import {
   isPerfSheetStale,
   parsePerfSheetBase,
   PERF_SHEET_STALE,
+  PERF_ACCOUNT_MISMATCH,
+  isOtherAccount,
+  parseBaseContentVersions,
 } from "@/lib/performance/rules";
-import { draftVersionOf, loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
+import { draftVersionOf, isContentVersionStale, loadPerfLogs, loadSentFeedbacks } from "@/lib/performance/sheet-flow";
 import {
   UNREFERENCED_FILE_GRACE_MS,
   buildPerfInfo,
@@ -111,6 +114,8 @@ export async function GET(request: NextRequest) {
     const finalTimes = finalSubmitTimes(logs, sheet?.submittedAt?.toISOString() ?? null);
 
     return NextResponse.json({
+      // 이 화면의 주인 — 화면이 저장·제출·파일 올리기에 함께 보내, 그 사이 다른 계정으로 로그인했으면 서버가 막는다
+      employeeId,
       label: quarterLabel(yq.year, yq.quarter),
       formVersion: sheet?.formVersion ?? PERF_FORM_VERSION,
       status: effectiveSheetStatus(sheet?.status, hasAnyContent(content), {
@@ -118,6 +123,8 @@ export async function GET(request: NextRequest) {
         sentFeedbackCount: feedbacks.length,
       }),
       content,
+      // 저장된 작성 중 내용의 버전 (DB 값 그대로에서 계산, 없으면 빈 내용의 버전) — 옛 창이 새 글을 덮지 않게
+      contentVersion: contentVersion(sheet?.content),
       draftContent,
       draftSubmittedAt: sheet?.draftSubmittedAt?.toISOString() ?? null,
       draftUpdatedAt: sheet?.draftUpdatedAt?.toISOString() ?? null,
@@ -162,8 +169,10 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content, baseDraftAt?, baseSubmittedAt? }
-// (작성 중 내용만 — 제출한 초안·최종본은 그대로). 화면이 보던 초안 버전·최종 제출 시각이 지금과 다르면 409 code "stale"
+// PUT /api/performance/my/sheet — 자동 저장 { year, quarter, content, baseDraftAt?, baseSubmittedAt?, baseContentVersions?, employeeId? }
+// (작성 중 내용만 — 제출한 초안·최종본은 그대로). 화면이 보던 초안 버전·최종 제출 시각이 지금과 다르거나,
+// 저장된 내용의 버전이 baseContentVersions 에 없으면 409 code "stale" (뒤의 경우 지금 버전을 contentVersion 으로 준다).
+// employeeId 가 세션의 직원과 다르면 409 code "account".
 export async function PUT(request: NextRequest) {
   try {
     const sessionR = await requireSession();
@@ -173,6 +182,10 @@ export async function PUT(request: NextRequest) {
     const { employeeId } = empR;
 
     const body = await request.json().catch(() => ({}));
+    // 같은 브라우저에서 다른 사람이 로그인한 뒤의 옛 창 — 다른 처리보다 먼저 막는다
+    if (isOtherAccount(body?.employeeId, employeeId)) {
+      return NextResponse.json({ error: PERF_ACCOUNT_MISMATCH, code: "account" }, { status: 409 });
+    }
     const yq = parseYearQuarter(body?.year, body?.quarter);
     if (!yq) return NextResponse.json({ error: BAD_QUARTER }, { status: 400 });
     const todayYmd = perfTodayYmd();
@@ -180,6 +193,7 @@ export async function PUT(request: NextRequest) {
     if (quarterError) return NextResponse.json({ error: quarterError }, { status: 400 });
     const sanitized = sanitizeContent(body?.content);
     const base = parsePerfSheetBase(body);
+    const baseContentVersions = parseBaseContentVersions(body);
 
     const save = () => prisma.$transaction(async (tx) => {
       // 행을 잠근 뒤 읽는다 — 동시에 들어온 제출과 순서를 맞추고, 화면이 보던 버전과 비교한다
@@ -195,6 +209,7 @@ export async function PUT(request: NextRequest) {
               select: {
                 id: true,
                 status: true,
+                content: true,
                 draftSubmittedAt: true,
                 draftUpdatedAt: true,
                 submittedAt: true,
@@ -216,6 +231,15 @@ export async function PUT(request: NextRequest) {
         )
       ) {
         return { ok: false as const, reason: PERF_SHEET_STALE, code: "stale" as const };
+      }
+      // 다른 창·기기에서 더 새 내용을 저장했다 — 덮지 않는다. 지금 버전을 알려 주어, 이 창이 아는 버전이면 화면이 충돌로 보지 않게
+      if (sheet && isContentVersionStale(baseContentVersions, sheet)) {
+        return {
+          ok: false as const,
+          reason: PERF_SHEET_STALE,
+          code: "stale" as const,
+          contentVersion: contentVersion(sheet.content),
+        };
       }
       const access = getSheetAccess({
         ...yq,
@@ -265,7 +289,15 @@ export async function PUT(request: NextRequest) {
 
     if (!result.ok) {
       const code = "code" in result ? result.code : undefined;
-      return NextResponse.json({ error: result.reason ?? "수정할 수 없습니다.", ...(code ? { code } : {}) }, { status: 409 });
+      const current = "contentVersion" in result ? result.contentVersion : undefined;
+      return NextResponse.json(
+        {
+          error: result.reason ?? "수정할 수 없습니다.",
+          ...(code ? { code } : {}),
+          ...(current ? { contentVersion: current } : {}),
+        },
+        { status: 409 }
+      );
     }
 
     // 어디에도 쓰이지 않고 만든 지 하루가 지난 파일 정리 — 실패해도 저장 응답은 그대로
@@ -281,6 +313,8 @@ export async function PUT(request: NextRequest) {
         hasDraft: !!result.sheet.draftSubmittedAt,
       }),
       updatedAt: result.sheet.updatedAt.toISOString(),
+      // 저장한 내용의 버전 — 화면이 "아는 버전" 목록에 넣는다
+      contentVersion: contentVersion(result.content),
     });
   } catch (error) {
     console.error("PUT /api/performance/my/sheet error:", error);

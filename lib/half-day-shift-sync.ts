@@ -169,11 +169,12 @@ export async function syncHalfDaysAfterShiftChange(
       }
       const newIn = new Date(`${it.ymd}T${d.to.in}:00+09:00`);
       const newOut = new Date(`${it.ymd}T${d.to.out}:00+09:00`);
-      // 낙관적 잠금 — 그사이 상태·시각이 바뀌었으면 0건 → 건너뜀
+      // 낙관적 잠금 — 그사이 시각이 바뀌었거나 맞출 대상 상태(승인·결재 대기)가 아니게 되면(취소·반려) 0건 → 건너뜀.
+      // 기준 시각을 구한 뒤 결재 대기가 승인된 것은 시각이 그대로면 맞춘다.
       const upd = await db.attendanceRequest.updateMany({
         where: {
           id: d.id,
-          status: it.status,
+          status: { in: HALF_DAY_SYNC_STATUSES },
           correctedCheckIn: it.storedIn,
           correctedCheckOut: it.storedOut,
         },
@@ -184,7 +185,12 @@ export async function syncHalfDaysAfterShiftChange(
         continue;
       }
       result.changed.push({ id: d.id, ymd: it.ymd, code: it.code, from: d.from, to: d.to });
-      await syncRequestCalendarTime(it, newIn, newOut, "half-day-sync");
+      // 캘린더 정보는 바꾼 뒤 다시 읽는다 — 기준 시각을 구한 뒤 승인되며 일정이 생겼을 수 있다
+      const cal = await db.attendanceRequest.findUnique({
+        where: { id: d.id },
+        select: { externalSource: true, externalEventId: true, calendarSourceId: true },
+      });
+      if (cal) await syncRequestCalendarTime({ id: d.id, ...cal }, newIn, newOut, "half-day-sync");
     }
 
     if (result.changed.length > 0) {

@@ -33,7 +33,16 @@ import {
   groupFeedbackReminders,
   reminderWindow,
 } from "@/lib/performance/notify-plan";
-import { hasAnyContent, isFeedbackEmpty, sameContent, sanitizeFeedback } from "@/lib/performance/form";
+import {
+  TEXTAREA_MAX,
+  cleanText,
+  contentVersion,
+  hasAnyContent,
+  isFeedbackEmpty,
+  sameContent,
+  sanitizeContent,
+  sanitizeFeedback,
+} from "@/lib/performance/form";
 
 // 2026년 4분기 — 초안 마감 2027-01-01(공휴일), 최종 2027-01-08
 const CYCLE = { submitStart: "2026-12-25", draftEnd: "2027-01-01", submitEnd: "2027-01-08" };
@@ -353,4 +362,45 @@ test("최종 제출 수정 표시 — 시각이 아니라 최종 제출 기록 �
   // 제출 전 / 기록이 없는 옛 자료
   assert.deepEqual(finalSubmitTimes([], null), { firstSubmittedAt: null, editedAt: null });
   assert.deepEqual(finalSubmitTimes([], submittedAt), { firstSubmittedAt: submittedAt, editedAt: null });
+});
+
+// ── 글자 정리·내용 버전 ──
+
+test("cleanText — NUL·반쪽 이모지를 지우고, 경계에서 잘린 이모지도 지우며, 여러 번 해도 같다", () => {
+  const smile = "\u{1F600}"; // 서로게이트 두 개
+  assert.equal(cleanText("a\u0000b"), "ab");
+  assert.equal(cleanText(` 앞${smile}뒤 `), `앞${smile}뒤`);
+  assert.equal(cleanText("x\uD83Dy\uDE00z"), "xyz"); // 짝 없는 반쪽
+  assert.equal(cleanText(`${smile.slice(1)}${smile}${smile[0]}`), smile);
+  // 2000자 경계에서 이모지가 잘리면 반쪽을 버린다
+  const long = "가".repeat(TEXTAREA_MAX - 1) + smile + "끝";
+  const cut = cleanText(long, TEXTAREA_MAX);
+  assert.equal(cut, "가".repeat(TEXTAREA_MAX - 1));
+  assert.ok(cut.length <= TEXTAREA_MAX);
+  // 자른 뒤 끝 공백도 지운다
+  assert.equal(cleanText("ab cd", 3), "ab");
+  for (const s of ["a\u0000 b ", long, ` ${smile}\uD800 `, "x".repeat(10) + smile]) {
+    for (const max of [undefined, 5, 11, TEXTAREA_MAX]) {
+      const once = cleanText(s, max);
+      assert.equal(cleanText(once, max), once, JSON.stringify([s.slice(0, 20), max]));
+    }
+  }
+  // 정리한 글이 들어간 내용 정리·검토 의견 정리도 여러 번 해도 같다
+  const raw = { basic: { department: `팀\u0000${smile[0]}` }, reflection: { a: "\uDE00" } };
+  const once = sanitizeContent(raw);
+  assert.deepEqual(sanitizeContent(once), once);
+  assert.equal((once.basic as { department: string }).department, "팀");
+  assert.equal(sanitizeFeedback({ goalsAndResults: `의견\u0000${smile[1]}` }).goalsAndResults, "의견");
+});
+
+test("contentVersion — 앞뒤 공백·키 순서만 다르면 같고, 글이 다르면 다르다", () => {
+  const a = { basic: { department: "연구개발팀", position: "선임" } };
+  const b = { basic: { position: " 선임 ", department: "연구개발팀  " } };
+  assert.equal(contentVersion(a), contentVersion(b));
+  assert.equal(contentVersion(sanitizeContent(a)), contentVersion(a));
+  assert.notEqual(contentVersion(a), contentVersion({ basic: { department: "연구개발팀", position: "책임" } }));
+  assert.equal(contentVersion(undefined), contentVersion({}));
+  assert.equal(contentVersion(null), contentVersion({}));
+  assert.notEqual(contentVersion({}), contentVersion(a));
+  assert.match(contentVersion(a), /^[0-9a-z]+-[0-9a-z]+$/);
 });

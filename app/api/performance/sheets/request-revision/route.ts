@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth-helpers";
 import { createNotifications } from "@/lib/notify";
+import { cleanText } from "@/lib/performance/form";
 import { parseYearQuarter, quarterLabel } from "@/lib/performance/rules";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +23,7 @@ export async function POST(request: NextRequest) {
     if (!Number.isInteger(employeeId) || employeeId <= 0 || !yq) {
       return NextResponse.json({ error: "직원과 분기를 올바르게 지정해 주세요." }, { status: 400 });
     }
-    const reason = typeof body?.reason === "string" ? body.reason.trim().slice(0, REASON_MAX) : "";
+    const reason = typeof body?.reason === "string" ? cleanText(body.reason, REASON_MAX) : "";
     if (!reason) {
       return NextResponse.json({ error: "수정 요청 사유를 입력해 주세요." }, { status: 400 });
     }

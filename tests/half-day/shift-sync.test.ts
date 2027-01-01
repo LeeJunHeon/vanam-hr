@@ -183,6 +183,10 @@ const db = {
         .sort((a, b) => a.startDate.getTime() - b.startDate.getTime())
         .map((r) => ({ ...r }));
     },
+    findUnique: async ({ where }: { where: { id: number } }) => {
+      const r = requests.find((x) => x.id === where.id);
+      return r ? { ...r } : null;
+    },
     updateMany: async ({ where, data }: { where: ReqWhere; data: Partial<Req> }) => {
       const list = requests.filter((r) => reqMatches(r, where));
       for (const r of list) Object.assign(r, data);
@@ -220,6 +224,7 @@ const { PUT: shiftPUT, POST: shiftPOST, DELETE: shiftDELETE } = await import("@/
 const { changeMyShift } = await import("@/lib/my-shift");
 const { PUT: patternPUT } = await import("@/app/api/shifts/route");
 const { PUT: rmPUT } = await import("@/app/api/employees/research-meeting/route");
+const { withHalfDaySync } = await import("@/lib/half-day-shift-sync");
 
 const A = 1; // 09~18 월~금
 const B = 2; // 07~16 월~목, 금 휴무
@@ -309,6 +314,29 @@ test("관리자 배정 수정 — 기준 시각 그대로인 오늘 이후 반�
     "시프트가 바뀌어 반차 시각이 변경되었습니다: 12/22 오후반차 14:00~18:00 → 11:00~16:00, " +
       "12/23 오후반차 14:00~18:00 → 11:00~16:00, 12/24 오전반차 09:00~14:00 → 07:00~11:00"
   );
+});
+
+test("기준 시각을 구한 뒤 승인된 반차도 맞춰지고 그때 생긴 캘린더 일정도 맞춘다, 취소된 반차는 그대로", async () => {
+  const approvedLater = addReq({ ymd: "2026-12-23", code: "HALF_PM", in: "14:00", out: "18:00", status: "pending" });
+  const cancelledLater = addReq({ ymd: "2026-12-24", code: "HALF_AM", in: "09:00", out: "14:00", status: "pending" });
+
+  const result = await withHalfDaySync(db as never, [EMP], async () => {
+    // 기준 시각을 구한 뒤, 시프트 저장과 같은 때에 결재가 끝났다 (승인하며 캘린더 일정이 생김 / 취소)
+    shifts[0].patternId = B;
+    Object.assign(approvedLater, { status: "approved", externalEventId: "ev9", calendarSourceId: 5 });
+    cancelledLater.status = "cancelled";
+    return "saved";
+  });
+  assert.equal(result, "saved");
+
+  assert.equal(hm(approvedLater), "11:00~16:00");
+  assert.equal(approvedLater.status, "approved");
+  assert.equal(hm(cancelledLater), "09:00~14:00");
+  assert.deepEqual(calendarCalls, [
+    { eventId: "ev9", start: kst("2026-12-23", "11:00").toISOString(), end: kst("2026-12-23", "16:00").toISOString() },
+  ]);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].body, "시프트가 바뀌어 12/23 오후반차 시각이 14:00~18:00 → 11:00~16:00 으로 변경되었습니다.");
 });
 
 test("한 건이면 알림 본문은 그 한 건 문장", async () => {

@@ -106,6 +106,19 @@ type Scope = "mine" | "all";
 const INPUT_CLS =
   "w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-200 disabled:bg-gray-50 disabled:text-gray-500";
 
+const FRESH_LOAD_ERROR = "지금 설정을 불러오지 못했습니다. 잠시 뒤 다시 눌러 주세요.";
+
+/** 자동 회차 설정을 지금 값으로 새로 불러온다 — 못 불러오면 null */
+async function fetchAutoSettings(): Promise<PerfAutoSettingsView | null> {
+  try {
+    const res = await fetch("/api/performance/auto-settings", { cache: "no-store" });
+    if (!res.ok) return null;
+    return (await res.json()) as PerfAutoSettingsView;
+  } catch {
+    return null;
+  }
+}
+
 /** 자동 회차 설정 저장 — 실패하면 화면에 보여 줄 문구 */
 async function putAutoSettings(
   s: PerfAutoSettings
@@ -217,6 +230,8 @@ export default function PerformanceAdminPage() {
   const [supervisorModal, setSupervisorModal] = useState(false);
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [toast, setToast] = useState("");
+  /** [회차 설정]·[자동 설정]을 열기 전에 지금 값을 새로 불러오는 중 (그동안 두 버튼은 꺼 둔다) */
+  const [opening, setOpening] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -301,14 +316,69 @@ export default function PerformanceAdminPage() {
     }
   }, [selectCycle]);
 
+  /** 스위치 — 지금 자동 설정을 새로 불러와 enabled 만 바꿔 저장한다 (오래 열어 둔 화면의 옛 값으로 다른 관리자의 설정을 되돌리지 않게).
+   *  바꿀 값은 누를 때 화면에 보이던 값의 반대 */
   const toggleAuto = async () => {
     if (!auto || autoSaving) return;
+    const nextEnabled = !auto.enabled;
     setAutoSaving(true);
-    const r = await putAutoSettings({ ...auto, enabled: !auto.enabled });
+    const fresh = await fetchAutoSettings();
+    if (!fresh) {
+      setAutoSaving(false);
+      return showRefreshError(FRESH_LOAD_ERROR);
+    }
+    const r = await putAutoSettings({ ...fresh, enabled: nextEnabled });
     setAutoSaving(false);
-    if (!r.ok) return showToast(r.error);
+    if (!r.ok) {
+      setAuto(fresh);
+      return showToast(r.error);
+    }
     setAuto(r.view);
     showToast(r.view.enabled ? "자동 회차 생성을 켰습니다." : "자동 회차 생성을 껐습니다.");
+  };
+
+  /** [자동 설정] — 지금 자동 설정을 새로 불러온 뒤 연다 */
+  const openAutoSettings = async () => {
+    if (opening) return;
+    setOpening(true);
+    const fresh = await fetchAutoSettings();
+    setOpening(false);
+    if (!fresh) return showRefreshError(FRESH_LOAD_ERROR);
+    setAuto(fresh);
+    setAutoModal(true);
+  };
+
+  /** [회차 설정] — 회차 목록과 그 회차의 제출 현황을 새로 불러온 뒤 연다.
+   *  그 사이 다른 회차로 바꿨거나 회차가 지워졌으면 열지 않는다. 둘 중 하나라도 못 불러오면 열지 않는다 */
+  const openCycleSettings = async () => {
+    const id = cycleIdRef.current;
+    if (opening || id == null) return;
+    setOpening(true);
+    const [listRes, rowsRes] = await Promise.all([
+      fetch("/api/performance/cycles", { cache: "no-store" })
+        .then(async (r) => (r.ok ? await r.json() : null))
+        .catch(() => null),
+      fetch(`/api/performance/cycles/${id}/status`, { cache: "no-store" })
+        .then(async (r) => (r.ok ? await r.json() : null))
+        .catch(() => null),
+    ]);
+    setOpening(false);
+    if (!listRes || !rowsRes) return showRefreshError(FRESH_LOAD_ERROR);
+    if (id !== cycleIdRef.current) return;
+    const list: CycleItem[] = listRes.cycles ?? [];
+    if (!list.some((c) => c.id === id)) {
+      // 회차가 지워졌다 — 열지 않고 목록만 지금 것으로
+      loadCycles();
+      return;
+    }
+    setCycles(list);
+    setDefaults(listRes.defaults ?? null);
+    setEmployees(listRes.employees ?? []);
+    setViewerInfo(listRes.viewer ?? null);
+    rowsReq.current++; // 먼저 나간 현황 요청이 새 값을 덮지 않게
+    setRowsLoading(false);
+    setRows(rowsRes.rows ?? []);
+    setCycleModal("edit");
   };
 
   /** 성과 불러오기. refresh — 열어 둔 내용 다시 불러오기(저장 뒤 등): 실패해도 보던 내용과 입력하던 글을 그대로 둔다 */
@@ -651,8 +721,8 @@ export default function PerformanceAdminPage() {
                   <Plus size={14} />새 회차 만들기
                 </button>
                 <button
-                  onClick={() => setCycleModal("edit")}
-                  disabled={!cycle || rowsLoading}
+                  onClick={openCycleSettings}
+                  disabled={!cycle || rowsLoading || opening}
                   className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
                 >
                   <Settings size={14} />회차 설정
@@ -700,8 +770,8 @@ export default function PerformanceAdminPage() {
             </button>
           )}
           <button
-            onClick={() => setAutoModal(true)}
-            disabled={!auto || loading || autoSaving}
+            onClick={openAutoSettings}
+            disabled={!auto || loading || autoSaving || opening}
             className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
           >
             <Settings size={14} />자동 설정

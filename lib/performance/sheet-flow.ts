@@ -7,6 +7,7 @@ import type { Prisma } from "@/app/generated/prisma/client";
 import {
   PERF_FORM_VERSION,
   PERF_REVIEW_FORM,
+  contentVersion,
   hasAnyContent,
   isFeedbackEmpty,
   sameContent,
@@ -136,6 +137,15 @@ export function draftVersionOf(s: { draftSubmittedAt: Date | null; draftUpdatedA
   return (s.draftUpdatedAt ?? s.draftSubmittedAt)?.toISOString() ?? null;
 }
 
+/**
+ * 저장된 작성 중 내용의 버전이 화면이 아는 버전 목록에 없는지 — 있으면 옛 창이 새 글을 덮으려는 것.
+ * 목록이 null(예전 화면)이거나 성과표 행이 없으면 비교하지 않는다.
+ */
+export function isContentVersionStale(baseContentVersions: string[] | null, sheet: { content: unknown } | null): boolean {
+  if (baseContentVersions === null || !sheet) return false;
+  return !baseContentVersions.includes(contentVersion(sheet.content));
+}
+
 // ── 초안·최종 제출 ──
 
 export type SubmitKind = "draft" | "final";
@@ -166,7 +176,9 @@ export async function submitSheet(
   rawContent: unknown,
   todayYmd: string,
   /** 화면이 보던 버전 — 다르면 409 stale, 아무것도 저장하지 않는다 (키가 없으면 비교 안 함) */
-  base: PerfSheetBase = {}
+  base: PerfSheetBase = {},
+  /** 화면이 아는 작성 중 내용의 버전 목록 — 저장된 내용의 버전이 없으면 409 stale (null 이면 비교 안 함) */
+  baseContentVersions: string[] | null = null
 ): Promise<SubmitResult> {
   // 제출 순간의 프로필(이름·상급자) — 최종 제출 때 profile_snapshot 에 저장 (다시 제출하면 갱신)
   const profile = kind === "final" ? await loadEmployeeProfile(employeeId) : null;
@@ -185,6 +197,7 @@ export async function submitSheet(
               select: {
                 id: true,
                 status: true,
+                content: true,
                 draftContent: true,
                 draftSubmittedAt: true,
                 draftUpdatedAt: true,
@@ -207,7 +220,8 @@ export async function submitSheet(
             revisionRequestedAt: sheet?.revisionRequestedAt?.toISOString() ?? null,
           },
           true
-        )
+        ) ||
+        isContentVersionStale(baseContentVersions, sheet)
       ) {
         return { kind: "conflict", error: PERF_SHEET_STALE, code: "stale" };
       }
@@ -318,7 +332,18 @@ export type FeedbackResult =
       sheetId: number;
       feedback: { content: PerfFeedbackContent; sentAt: string | null; editedAt: string | null; updatedAt: string };
     }
-  | { ok: false; status: number; error: string; code?: "stale" };
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      code?: "stale" | "conflict";
+      /** conflict 일 때 — 지금 저장된 내 의견 (없으면 null) */
+      feedback?: { content: PerfFeedbackContent; sentAt: string | null; editedAt: string | null; updatedAt: string } | null;
+    };
+
+/** 같은 상급자가 다른 창·기기에서 저장한 의견이 있을 때 (409, code "conflict") */
+export const FEEDBACK_CONFLICT =
+  "다른 창이나 기기에서 저장한 내 의견이 있습니다. 필요하면 쓰던 글을 복사한 뒤 저장된 의견을 불러와 주세요.";
 
 const FEEDBACK_STALE = "그 사이 직원이 내용을 다시 제출했습니다. 새 내용을 불러왔습니다. 입력하던 의견은 그대로 있으니 확인한 뒤 다시 저장해 주세요.";
 
@@ -327,6 +352,7 @@ const FEEDBACK_STALE = "그 사이 직원이 내용을 다시 제출했습니다
  * 지금 그 직원의 상급자로 지정된 사람만(지정되지 않은 관리자는 403). 제출한 초안이나 최종본이 있어야 하고,
  * 04 평가가 확정되면 잠긴다. 화면이 보던 초안·최종 제출 시각이 지금과 다르면 409(stale).
  * 보냈거나 보낸 것을 고칠 때는 세 칸을 다 비울 수 없다. 내용이 같으면 기록·알림 없이 그대로 돌려준다.
+ * 그 밖에 화면이 보던 내 의견의 updatedAt(baseFeedbackAt)이 지금과 다르면 409(conflict) — 옛 창이 새 의견을 덮지 않게.
  */
 export async function saveFeedback(
   viewer: PerfViewer,
@@ -337,6 +363,8 @@ export async function saveFeedback(
     send: boolean;
     baseDraftAt: string | null;
     baseSubmittedAt: string | null;
+    /** 화면이 보던 내 의견의 updatedAt (없었으면 null). undefined 면 비교하지 않는다(예전 화면) */
+    baseFeedbackAt?: string | null;
   }
 ): Promise<FeedbackResult> {
   const { employeeId, yq } = args;
@@ -388,6 +416,15 @@ export async function saveFeedback(
     const contentChanged = !existing || !sameFeedback(existing.content, content);
     if (existing && !contentChanged && (wasSent || !args.send)) {
       return { ok: true, event: null, changed: false, sheetId: sheet.id, feedback: view(existing) };
+    }
+    if (args.baseFeedbackAt !== undefined && (existing?.updatedAt.toISOString() ?? null) !== args.baseFeedbackAt) {
+      return {
+        ok: false,
+        status: 409,
+        error: FEEDBACK_CONFLICT,
+        code: "conflict",
+        feedback: existing ? view(existing) : null,
+      };
     }
 
     const now = new Date();

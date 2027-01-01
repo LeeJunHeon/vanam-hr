@@ -421,15 +421,27 @@ export function isEvidenceValue(v: unknown): v is PerfEvidenceValue {
   return isPlainObject(v) && typeof v.text === "string" && Array.isArray(v.fileIds);
 }
 
+const SURROGATES = /[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g;
+
+/**
+ * 글자 정리 — PostgreSQL 이 거부하는 NUL 문자와 짝 없는 서로게이트(반쪽 이모지)를 지우고 trim, 최대 글자 수로 자른다.
+ * 자르다 이모지가 반쪽이 되면 그것도 지운다. 여러 번 정리해도 결과가 같다(contentVersion 이 여기에 기댄다).
+ */
+export function cleanText(raw: string, max?: number | null): string {
+  const strip = (v: string) => v.replaceAll("\u0000", "").replace(SURROGATES, (m) => (m.length === 2 ? m : ""));
+  const text = strip(raw).trim();
+  return max == null || text.length <= max ? text : strip(text.slice(0, max)).trimEnd();
+}
+
 /**
  * 증빙 값 정리 — 문자열(예전 저장 값)이면 { text: 그 문자열, fileIds: [] }.
  * 객체면 text 는 trim·최대 글자, fileIds 는 양의 정수만·중복 제거·maxFiles 개까지. 그 밖은 빈 값.
  */
 function sanitizeEvidence(field: PerfField, raw: unknown): PerfEvidenceValue {
   const max = fieldMaxLength(field) ?? URL_MAX;
-  if (typeof raw === "string") return { text: raw.trim().slice(0, max), fileIds: [] };
+  if (typeof raw === "string") return { text: cleanText(raw, max), fileIds: [] };
   if (!isPlainObject(raw)) return { text: "", fileIds: [] };
-  const text = typeof raw.text === "string" ? raw.text.trim().slice(0, max) : "";
+  const text = typeof raw.text === "string" ? cleanText(raw.text, max) : "";
   const ids = Array.isArray(raw.fileIds) ? raw.fileIds : [];
   const fileIds = Array.from(
     new Set(ids.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0))
@@ -442,7 +454,7 @@ function sanitizeValue(field: PerfField, raw: unknown): PerfCellValue {
     case "text":
     case "textarea":
     case "url":
-      return typeof raw === "string" ? raw.trim().slice(0, fieldMaxLength(field) ?? undefined) : "";
+      return typeof raw === "string" ? cleanText(raw, fieldMaxLength(field)) : "";
     case "number":
       return toNumberOrNull(raw);
     case "date":
@@ -609,6 +621,24 @@ export function sameContent(a: unknown, b: unknown, form: PerfForm = PERF_FORM):
   return JSON.stringify(sanitizeContent(a, form)) === JSON.stringify(sanitizeContent(b, form));
 }
 
+/**
+ * 내용의 버전 — 정리한 내용으로 계산하므로 앞뒤 공백·키 순서만 다르면 같다.
+ * 브라우저와 서버가 같은 값을 내야 해서 crypto 를 쓰지 않는다(53비트 해시 + 길이).
+ */
+export function contentVersion(raw: unknown, form: PerfForm = PERF_FORM): string {
+  const s = JSON.stringify(sanitizeContent(raw, form));
+  let a = 0xdeadbeef,
+    b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return `${s.length.toString(36)}-${(4294967296 * (2097151 & b) + (a >>> 0)).toString(36)}`;
+}
+
 /** 무엇이든 입력한 내용이 있는지 */
 export function hasAnyContent(content: unknown, form: PerfForm = PERF_FORM): boolean {
   const c = sanitizeContent(content, form);
@@ -740,7 +770,7 @@ export function sanitizeFeedback(raw: unknown): PerfFeedbackContent {
   const out = {} as PerfFeedbackContent;
   for (const k of PERF_FEEDBACK_PARTS) {
     const v = src[k];
-    out[k] = typeof v === "string" ? v.trim().slice(0, FEEDBACK_MAX) : "";
+    out[k] = typeof v === "string" ? cleanText(v, FEEDBACK_MAX) : "";
   }
   return out;
 }

@@ -30,6 +30,8 @@ export const FEEDBACK_LEAVE_CONFIRM = "보내거나 저장하지 않은 검토 �
 
 const EMPTY_FEEDBACK: PerfFeedbackContent = { goalsAndResults: "", achievements: "", selfReview: "" };
 
+type MyFeedback = NonNullable<ReviewerSheetView["myFeedback"]>;
+
 export default function PerfReviewerViewer({
   sheet,
   employeeId,
@@ -66,6 +68,25 @@ export default function PerfReviewerViewer({
   const mine = sheet.myFeedback;
   const isSup = mine !== undefined;
   const [text, setText] = useState<PerfFeedbackContent>(() => (mine ? sanitizeFeedback(mine.content) : EMPTY_FEEDBACK));
+  // 이 창이 보던 내 의견의 updatedAt (없었으면 null) — 저장에 함께 보내, 다른 창·기기가 그 사이 저장했으면 서버가 409 conflict
+  const mineAt = mine?.updatedAt ?? null;
+  const [baseFeedbackAt, setBaseFeedbackAt] = useState<string | null>(mineAt);
+  // 409 conflict 로 받은 지금 저장된 의견 — [저장된 의견 불러오기]에 쓴다 (없었으면 null)
+  const [conflict, setConflict] = useState<{ feedback: MyFeedback | null } | null>(null);
+  // 다시 불러왔을 때 내 의견이 바뀌어 있으면(다른 창·기기에서 저장) 쓰던 글이 없을 때만 새 의견으로 바꾼다.
+  // 쓰던 글이 있으면 글과 기준 시각을 그대로 둔다 — 저장하면 409 conflict 로 알려 준다
+  const [seenMine, setSeenMine] = useState(() => ({
+    at: mineAt,
+    content: mine ? sanitizeFeedback(mine.content) : EMPTY_FEEDBACK,
+  }));
+  if (mineAt !== seenMine.at) {
+    const next = mine ? sanitizeFeedback(mine.content) : EMPTY_FEEDBACK;
+    setSeenMine({ at: mineAt, content: next });
+    if (sameFeedback(text, seenMine.content) || sameFeedback(text, next)) {
+      setText(next);
+      setBaseFeedbackAt(mineAt);
+    }
+  }
   // 보낸 의견은 [수정]을 눌러야 고친다
   const [editingSent, setEditingSent] = useState(false);
   const [busy, setBusy] = useState<"" | "save" | "send">("");
@@ -114,19 +135,33 @@ export default function PerfReviewerViewer({
           send,
           baseDraftAt: sheet.baseDraftAt,
           baseSubmittedAt: sheet.baseSubmittedAt,
+          baseFeedbackAt,
+          // 같은 브라우저에서 다른 사람이 로그인한 뒤의 옛 창이면 서버가 409 account
+          ...(sheet.viewerEmployeeId != null ? { viewerEmployeeId: sheet.viewerEmployeeId } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error ?? "검토 의견을 저장하지 못했습니다.");
+        // 같은 상급자가 다른 창·기기에서 저장 — 쓰던 글은 그대로 두고 [저장된 의견 불러오기]를 보여 준다
+        if (res.status === 409 && data.code === "conflict" && alive.current) {
+          setConflict({ feedback: (data.feedback as MyFeedback | null) ?? null });
+        }
         // 그 사이 직원이 다시 제출 — 입력하던 글은 그대로 두고 내용만 새로 불러온다
         if (res.status === 409 && data.code === "stale") await onReloadSheet();
         return;
       }
-      // 저장을 누른 뒤 더 쓴 글은 저장되지 않았다 — 이동 확인이 그대로 묻게 둔다
+      if (alive.current) {
+        if (typeof data.feedback?.updatedAt === "string") setBaseFeedbackAt(data.feedback.updatedAt);
+        setConflict(null);
+      }
+      // 저장을 누른 뒤 더 쓴 글은 저장되지 않았다 — 이동 확인이 그대로 묻게 둔다.
+      // 보내기였으면 입력칸을 열어 두어 더 쓴 글이 보이게 한다 (임시 저장·수정 저장은 그대로)
       if (alive.current && editSeq.current === seq) {
         dirtyRef.current = false;
         setEditingSent(false);
+      } else if (alive.current && send) {
+        setEditingSent(true);
       }
       showToast(
         data.event === "send"
@@ -143,6 +178,20 @@ export default function PerfReviewerViewer({
     } finally {
       setBusy("");
     }
+  };
+
+  /** [저장된 의견 불러오기] — 409 conflict 로 받은 의견으로 입력칸과 기준 시각을 바꾸고 열람을 다시 불러온다 */
+  const loadSavedFeedback = async () => {
+    if (!conflict) return;
+    const fb = conflict.feedback;
+    editSeq.current++;
+    dirtyRef.current = false;
+    setText(fb ? sanitizeFeedback(fb.content) : EMPTY_FEEDBACK);
+    setBaseFeedbackAt(fb?.updatedAt ?? null);
+    setEditingSent(false);
+    setConflict(null);
+    setError("");
+    await onReloadSheet();
   };
 
   const cancelEdit = () => {
@@ -289,6 +338,15 @@ export default function PerfReviewerViewer({
             <p className="text-xs text-gray-500">{sheet.feedbackBlockReason}</p>
           )}
           {error && <p className="text-sm text-rose-600">{error}</p>}
+          {conflict && (
+            <button
+              onClick={loadSavedFeedback}
+              disabled={!!busy}
+              className={`${btn} bg-white border border-rose-200 text-rose-700 hover:bg-rose-50`}
+            >
+              저장된 의견 불러오기
+            </button>
+          )}
         </div>
       ) : (
         sheet.feedbackBlockReason && (
