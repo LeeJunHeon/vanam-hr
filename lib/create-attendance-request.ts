@@ -7,7 +7,7 @@ import {
   syncApprovedRequestToCalendar,
   notifyTeamOfApprovedRequest,
 } from "@/lib/finalize-approval";
-import { checkLeaveRequest } from "@/lib/annual-leave";
+import { checkLeaveRequest, findLeaveDayConflict } from "@/lib/annual-leave";
 import { resolveApprovers, getApprovalCategoryId } from "@/lib/approval-resolver";
 import { HALF_DAY_SINGLE_DATE_MSG, HALF_DAY_UNAVAILABLE_MSG, isHalfDayCode } from "@/lib/half-day";
 import { computeHalfDayTimes } from "@/lib/half-day-info";
@@ -449,7 +449,16 @@ export async function createAttendanceRequest(
 
   const now = new Date();
 
-  const created = await prisma.$transaction(async (tx) => {
+  const saved = await prisma.$transaction(async (tx) => {
+    // 같은 날 연차 중복 — 직원 행을 잠근 뒤 확인 (겹치면 아무것도 저장하지 않는다)
+    const conflict = await findLeaveDayConflict(tx, {
+      employeeId: emp.id,
+      startDate: startD,
+      endDate: endD,
+      category,
+    });
+    if (conflict) return { conflict, req: null };
+
     const req = await tx.attendanceRequest.create({
       data: {
         employeeId: emp.id,
@@ -480,8 +489,10 @@ export async function createAttendanceRequest(
       await applyAutoApprovalInTx(tx, req, category);
     }
 
-    return req;
+    return { conflict: null, req };
   });
+  if (saved.req === null) return { ok: false, error: saved.conflict, status: 409 };
+  const created = saved.req;
 
   // 자동승인 → 캘린더 등록 + 팀 일정 알림 (트랜잭션 밖, 실패해도 신청 유지)
   if (isAutoApproved) {

@@ -18,6 +18,7 @@ import {
 } from "@/lib/create-attendance-request";
 import { revertCancelledRequestFromDaily } from "@/lib/finalize-approval";
 import { retimeAttendanceRequest } from "@/lib/attendance-request-retime";
+import { findLeaveDayConflict } from "@/lib/annual-leave";
 
 function parseDate(s: string | null | undefined): Date | null {
   if (!s || typeof s !== "string") return null;
@@ -536,7 +537,17 @@ export async function PUT(request: NextRequest) {
         calendarEventDescription?.trim() || null;
     }
 
-    const saved = await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
+      // 같은 날 연차 중복 — 직원 행을 잠근 뒤 확인, 고치는 신청 자신은 뺀다 (겹치면 아무것도 저장하지 않는다)
+      const conflict = await findLeaveDayConflict(tx, {
+        employeeId: before.employeeId,
+        startDate: v.startD,
+        endDate: v.endD,
+        category: v.category,
+        excludeRequestId: idNum,
+      });
+      if (conflict) return { conflict } as const;
+
       // 조회 이후 상태가 바뀌었으면(동시 승인·취소) 409
       const upd = await tx.attendanceRequest.updateMany({
         where: { id: idNum, status: "pending" },
@@ -555,6 +566,10 @@ export async function PUT(request: NextRequest) {
       }
       return req;
     });
+    if (result && "conflict" in result) {
+      return NextResponse.json({ error: result.conflict }, { status: 409 });
+    }
+    const saved = result;
     if (!saved) {
       return NextResponse.json(
         { error: "요청 상태가 바뀌었습니다. 새로고침 후 다시 시도하세요." },

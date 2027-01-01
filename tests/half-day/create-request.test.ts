@@ -23,6 +23,12 @@ let assignment: { schedule: Point[] } | null = null;
 let policies: { key: string; value: string }[] = [];
 let holidays: string[] = [];
 let created: Record<string, unknown>[] = [];
+// 같은 날 연차 중복 (lib/annual-leave findLeaveDayConflict 가짜) — 돌려줄 문구와 받은 인자
+let leaveConflict: string | null = null;
+let conflictCalls: { tx: unknown; input: Record<string, unknown> }[] = [];
+// 결재 대기 중 수정(PUT) — 고칠 신청과 updateMany 호출
+let pendingRequest: Record<string, unknown> | null = null;
+let updates: Record<string, unknown>[] = [];
 
 const CATEGORIES: Record<number, { id: number; code: string; name: string; type: string; annualLeaveDeduct: number; requireApproval: boolean; isActive: boolean }> = {
   1: { id: 1, code: "HALF_AM", name: "오전반차", type: "leave", annualLeaveDeduct: 0.5, requireApproval: true, isActive: true },
@@ -51,7 +57,10 @@ const prismaFake = {
     findMany: async ({ where }: { where?: { key?: { in?: string[] } } } = {}) =>
       where?.key?.in ? policies.filter((p) => where.key!.in!.includes(p.key)) : policies,
   },
-  attendanceRequest: {},
+  attendanceRequest: {
+    findUnique: async ({ where }: { where: { id: number } }) =>
+      pendingRequest && pendingRequest.id === where.id ? pendingRequest : null,
+  },
   $transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
     fn({
       attendanceRequest: {
@@ -59,7 +68,13 @@ const prismaFake = {
           created.push(data);
           return { id: 500 + created.length, status: data.status, ...data };
         },
+        updateMany: async (a: Record<string, unknown>) => {
+          updates.push(a);
+          return { count: 1 };
+        },
+        findUniqueOrThrow: async () => ({ ...pendingRequest }),
       },
+      notification: { deleteMany: async () => ({ count: 0 }) },
     }),
 };
 
@@ -69,6 +84,10 @@ fakeModule("@/lib/annual-leave", {
   getHolidaySet: async () => new Set(holidays),
   checkLeaveRequest: async () => ({ ok: true }),
   loadWorkDayChecker: async () => () => true,
+  findLeaveDayConflict: async (tx: unknown, input: Record<string, unknown>) => {
+    conflictCalls.push({ tx, input });
+    return leaveConflict;
+  },
 });
 fakeModule("@/lib/approval-resolver", {
   resolveApprovers: async () => ({ approverIds: [99], approvalMode: "all", deputyApproverId: null, excludedSelf: false }),
@@ -93,6 +112,10 @@ beforeEach(() => {
   policies = [];
   holidays = [];
   created = [];
+  leaveConflict = null;
+  conflictCalls = [];
+  pendingRequest = null;
+  updates = [];
 });
 
 async function chat(body: Record<string, unknown>) {
@@ -265,4 +288,75 @@ test("결재 대기 중 수정(PUT 이 쓰는 같은 검사) — 날짜를 바�
     { excludeRequestId: 77 }
   );
   assert.deepEqual(bad, { ok: false, error: HALF_DAY_UNAVAILABLE_MSG, status: 400 });
+});
+
+// ── 같은 날 연차 중복 (3단계) ──
+
+const CONFLICT_MSG =
+  "11월 23일에 이미 신청한 연차가 있습니다(오전반차, 결재 대기). 바꾸려면 먼저 그 신청을 취소해 주세요.";
+
+test("같은 날 연차가 겹치면 409 와 문구, 아무것도 저장하지 않는다 (챗·웹 모두, 저장 트랜잭션 안에서 확인)", async () => {
+  leaveConflict = CONFLICT_MSG;
+  const r = await chat({ category: "오전반차", startDate: MON, endDate: MON });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error, CONFLICT_MSG);
+  const req = new Request("http://localhost/api/attendance-requests", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ employeeId: 8, categoryId: 1, startDate: MON, endDate: MON }),
+  }) as unknown as NextRequest;
+  const w = await webPOST(req);
+  assert.equal(w.status, 409);
+  assert.equal((await w.json()).error, CONFLICT_MSG);
+  assert.equal(created.length, 0);
+  // 트랜잭션의 tx 로 부르고(전역 prisma 아님), 이번 신청의 직원·기간·항목을 넘긴다
+  assert.equal(conflictCalls.length, 2);
+  for (const c of conflictCalls) {
+    assert.notEqual(c.tx, prismaFake);
+    assert.equal(c.input.employeeId, 8);
+    assert.equal((c.input.startDate as Date).toISOString(), `${MON}T00:00:00.000Z`);
+    assert.equal((c.input.category as { id: number }).id, 1);
+    assert.equal(c.input.excludeRequestId, undefined);
+  }
+});
+
+test("겹치지 않으면 지금처럼 저장 (차감 없는 병가도 같은 길로 지나간다)", async () => {
+  const r = await chat({ category: "병가", startDate: MON, endDate: MON });
+  assert.equal(r.status, 201);
+  assert.equal(created.length, 1);
+  assert.equal((conflictCalls[0].input.category as { id: number }).id, 3);
+});
+
+test("결재 대기 중 수정 — 고치는 신청 자신은 빼고 확인, 겹치면 409 이고 아무것도 고치지 않는다", async () => {
+  const { PUT: webPUT } = await import("@/app/api/attendance-requests/route");
+  pendingRequest = {
+    id: 77,
+    employeeId: 8,
+    categoryId: 2,
+    status: "pending",
+    startDate: new Date(`${MON}T00:00:00.000Z`),
+    endDate: new Date(`${MON}T00:00:00.000Z`),
+    correctedCheckIn: null,
+    correctedCheckOut: null,
+  };
+  const put = (body: Record<string, unknown>) =>
+    webPUT(
+      new Request("http://localhost/api/attendance-requests?id=77", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }) as unknown as NextRequest
+    );
+  leaveConflict = CONFLICT_MSG;
+  const r = await put({ categoryId: 1 });
+  assert.equal(r.status, 409);
+  assert.equal((await r.json()).error, CONFLICT_MSG);
+  assert.equal(updates.length, 0);
+  assert.equal(conflictCalls.at(-1)!.input.excludeRequestId, 77);
+  assert.equal((conflictCalls.at(-1)!.input.category as { id: number }).id, 1);
+  // 겹치지 않으면 지금처럼 고친다
+  leaveConflict = null;
+  const ok = await put({ categoryId: 1 });
+  assert.equal(ok.status, 200);
+  assert.equal(updates.length, 1);
 });

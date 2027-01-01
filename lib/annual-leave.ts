@@ -5,6 +5,9 @@ import { assignmentOn, loadShiftAssignments } from "@/lib/employee-shift";
 import { LIVE_REQUEST_STATUSES } from "@/lib/attendance-live-requests";
 import { getLatePenaltySettings, getLateSummaries, type LateSummary } from "@/lib/late-penalty";
 
+/** 조회에 쓰는 DB — 저장 트랜잭션 안에서 부를 때는 그 tx 를 넘긴다 */
+type Db = Prisma.TransactionClient | typeof prisma;
+
 export interface AnnualLeavePolicyValues {
   baseDays: number;
   incrementStartYear: number;
@@ -19,8 +22,8 @@ export interface AnnualLeavePolicyValues {
 }
 
 // from~to(YYYY-MM-DD, inclusive)의 hr.holidays를 'YYYY-MM-DD' Set으로 반환.
-export async function getHolidaySet(fromYmd: string, toYmd: string): Promise<Set<string>> {
-  const rows = await prisma.holiday.findMany({
+export async function getHolidaySet(fromYmd: string, toYmd: string, db: Db = prisma): Promise<Set<string>> {
+  const rows = await db.holiday.findMany({
     where: {
       holidayDate: {
         gte: new Date(`${fromYmd}T00:00:00.000Z`),
@@ -72,13 +75,14 @@ function pendingLeaveRequestWhere(employeeId: number): Prisma.AttendanceRequestW
 export async function loadWorkDayChecker(
   employeeIds: number[],
   fromYmd: string,
-  toYmd: string
+  toYmd: string,
+  db: Db = prisma
 ): Promise<(employeeId: number, day: Date) => boolean> {
-  const holidays = await getHolidaySet(fromYmd, toYmd);
+  const holidays = await getHolidaySet(fromYmd, toYmd, db);
 
   // 직원·날짜 시프트 조회는 lib/employee-shift 한 곳 (loadShiftAndGrace 와 같은 조건 — pattern is_active + 기간 겹침,
   // start_date DESC 라 날짜별 첫 매칭 = LIMIT 1 과 같은 선택)
-  const byEmployee = await loadShiftAssignments(prisma, employeeIds, fromYmd, toYmd);
+  const byEmployee = await loadShiftAssignments(db, employeeIds, fromYmd, toYmd);
 
   return (employeeId: number, day: Date): boolean => {
     const d = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()));
@@ -91,6 +95,81 @@ export async function loadWorkDayChecker(
     const dow = d.getUTCDay(); // 0=일, 6=토
     return dow !== 0 && dow !== 6;
   };
+}
+
+// ── 같은 날 연차 중복 막기 ──
+// 연차를 차감하는 신청(annualLeaveDeduct > 0)은 한 사람이 하루에 1일까지만.
+// 오전반차 + 오후반차는 함께 되고, 연차 + 연차, 연차 + 반차, 같은 반차 두 번은 막는다.
+// 비교 대상 = 차감을 셀 때와 같은 조건(usedLeaveRequestWhere — calendar_auto 제외) + 결재 대기. 취소·반려는 들어가지 않는다.
+// 근무일이 아닌 날(차감 없음)은 넘어간다.
+
+const LEAVE_STATUS_LABEL: Record<string, string> = {
+  pending: "결재 대기",
+  approved: "승인됨",
+  auto_approved: "승인됨",
+  auto_delegated: "승인됨",
+};
+const ONE_DAY_EPS = 1e-9;
+
+export interface LeaveDayConflictInput {
+  employeeId: number;
+  startDate: Date;
+  endDate: Date;
+  /** 이번 신청의 근태 항목 */
+  category: { id: number; annualLeaveDeduct: unknown };
+  /** 결재 대기 중 수정 — 고치는 신청 자신은 비교에서 뺀다 */
+  excludeRequestId?: number;
+}
+
+/**
+ * 같은 날 연차가 겹치는지 — 겹치면 안내 문구, 아니면 null.
+ * 반드시 저장 트랜잭션 안에서 그 tx 로 부른다: 먼저 직원 행을 잠가(FOR NO KEY UPDATE) 두 번 눌러 동시에 들어온 신청도 하나만 되게 한다.
+ * 차감 없는 항목이면 잠그지 않고 바로 null.
+ */
+export async function findLeaveDayConflict(tx: Db, input: LeaveDayConflictInput): Promise<string | null> {
+  const deduct = input.category.annualLeaveDeduct ? Number(input.category.annualLeaveDeduct) : 0;
+  if (!(deduct > 0)) return null;
+  await tx.$queryRaw`SELECT id FROM hr.employees WHERE id = ${input.employeeId} FOR NO KEY UPDATE`;
+
+  const others = await tx.attendanceRequest.findMany({
+    where: {
+      ...usedLeaveRequestWhere(input.employeeId),
+      status: { in: [...LIVE_REQUEST_STATUSES, "pending"] },
+      startDate: { lte: input.endDate },
+      endDate: { gte: input.startDate },
+      ...(input.excludeRequestId !== undefined ? { id: { not: input.excludeRequestId } } : {}),
+    },
+    select: {
+      id: true,
+      startDate: true,
+      endDate: true,
+      status: true,
+      categoryId: true,
+      category: { select: { name: true, annualLeaveDeduct: true } },
+    },
+    orderBy: [{ startDate: "asc" }, { id: "asc" }],
+  });
+  if (others.length === 0) return null;
+
+  const ymd = (d: Date) => d.toISOString().split("T")[0];
+  const isWorkDay = await loadWorkDayChecker([input.employeeId], ymd(input.startDate), ymd(input.endDate), tx);
+  const cur = new Date(Date.UTC(input.startDate.getUTCFullYear(), input.startDate.getUTCMonth(), input.startDate.getUTCDate()));
+  const last = new Date(Date.UTC(input.endDate.getUTCFullYear(), input.endDate.getUTCMonth(), input.endDate.getUTCDate()));
+  for (; cur <= last; cur.setUTCDate(cur.getUTCDate() + 1)) {
+    if (!isWorkDay(input.employeeId, cur)) continue;
+    const day = ymd(cur);
+    const onDay = others.filter((r) => ymd(r.startDate) <= day && day <= ymd(r.endDate));
+    if (onDay.length === 0) continue;
+    const used = onDay.reduce((sum, r) => sum + Number(r.category.annualLeaveDeduct ?? 0), 0);
+    const sameItem = onDay.some((r) => r.categoryId === input.category.id);
+    if (!sameItem && used + deduct <= 1 + ONE_DAY_EPS) continue;
+    const list = onDay.map((r) => `${r.category.name}, ${LEAVE_STATUS_LABEL[r.status] ?? r.status}`).join(" / ");
+    return (
+      `${cur.getUTCMonth() + 1}월 ${cur.getUTCDate()}일에 이미 신청한 연차가 있습니다(${list}). ` +
+      "바꾸려면 먼저 그 신청을 취소해 주세요."
+    );
+  }
+  return null;
 }
 
 // [start, end] inclusive 중 근무일 수.
