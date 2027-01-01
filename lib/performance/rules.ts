@@ -200,7 +200,7 @@ export function checkCycleDates(
   if (empty) return opts.draftRequired ? "초안 마감일을 입력해 주세요." : null;
   if (!isValidYmd(d.draftEnd)) return "초안 마감 날짜가 올바르지 않습니다.";
   if (d.draftEnd < d.submitStart) return "초안 마감은 제출 시작일보다 빠를 수 없습니다.";
-  if (d.draftEnd >= d.submitEnd) return "초안 마감은 최종 마감보다 빨라야 합니다.";
+  if (d.draftEnd >= d.submitEnd) return "초안 마감은 최종 마감보다 빨라야 합니다. 최종 마감 날짜도 함께 바꿔 주세요.";
   return null;
 }
 

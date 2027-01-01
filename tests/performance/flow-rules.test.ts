@@ -330,7 +330,7 @@ test("회차 날짜 검사 — 시작 ≤ 초안 < 최종, 새 회차는 초안 
   assert.equal(checkCycleDates(NO_DRAFT_CYCLE, { draftRequired: false }), null);
   assert.equal(
     checkCycleDates({ ...CYCLE, draftEnd: "2027-01-08" }, { draftRequired: true }),
-    "초안 마감은 최종 마감보다 빨라야 합니다."
+    "초안 마감은 최종 마감보다 빨라야 합니다. 최종 마감 날짜도 함께 바꿔 주세요."
   );
   assert.equal(
     checkCycleDates({ ...CYCLE, draftEnd: "2026-12-24" }, { draftRequired: true }),

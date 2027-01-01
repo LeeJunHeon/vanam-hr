@@ -21,7 +21,7 @@ const NOTIFY_TYPES: { type: string; label: string; desc: string; channels: ("app
   { type: "attendance_alert", label: "근태 확인 요청", desc: "결근/지각/조퇴 기록 시 본인에게", channels: ["app", "email", "push"] },
   { type: "team_schedule", label: "팀 일정 안내", desc: "같은 부서 동료의 휴가/반차 승인 시 팀원에게", channels: ["app", "email", "push"] },
   { type: "perf_revision", label: "성과 수정 요청", desc: "관리자가 성과 수정을 요청하면 본인에게", channels: ["app", "email", "push"] },
-  { type: "perf_open", label: "성과 회차 등록", desc: "성과 제출 회차가 만들어지거나 대상자로 추가되면, 초안 마감이 처음 정해지면 본인에게", channels: ["app", "email", "push"] },
+  { type: "perf_open", label: "성과 회차 등록", desc: "성과 제출 회차가 만들어지거나 대상자로 추가되면, 초안 마감이 처음 정해지면, 관리자가 바뀐 일정을 알리면 본인에게", channels: ["app", "email", "push"] },
   { type: "perf_draft", label: "성과 초안 제출", desc: "담당 직원이 성과 초안을 제출하거나 다시 제출하면 상급자에게", channels: ["app", "email", "push"] },
   { type: "perf_feedback", label: "성과 검토 의견", desc: "상급자가 검토 의견을 보내거나 고치면 본인에게", channels: ["app", "email", "push"] },
   { type: "perf_final", label: "성과 최종 제출", desc: "담당 직원이 최종 제출하면 상급자에게 (수정 요청 뒤 다시 제출하면 요청한 관리자에게도)", channels: ["app", "email", "push"] },

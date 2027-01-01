@@ -477,6 +477,84 @@ test("초안 마감을 처음 넣으면 재직 대상자 전원에게 일정 안
   assert.equal((me.body.access as { canSubmitDraft: boolean }).canSubmitDraft, true);
 });
 
+// ── 회차 날짜 바꾸기 · 바뀐 일정 알리기 (notify) ──
+
+const dateToYmdTest = (d: unknown) => (d as Date).toISOString().slice(0, 10);
+
+/** 최종 제출까지 마친 성과표 (초안 → 최종) */
+function insertFinalSheet(employeeId: number) {
+  return db.insert("perfSheet", {
+    employeeId,
+    ...yq,
+    formVersion: "test",
+    content: PARTIAL,
+    draftContent: PARTIAL,
+    draftSubmittedAt: new Date("2026-12-26T01:00:00Z"),
+    submittedContent: PARTIAL,
+    submittedAt: new Date("2026-12-27T01:00:00Z"),
+    status: "submitted",
+  });
+}
+
+test("초안·최종 제출자가 있어도 날짜를 바꿀 수 있고(200) 성과표는 그대로, 알리면 전에도 지금도 대상자인 재직자에게만", async () => {
+  as(A);
+  assert.equal((await draft(PARTIAL)).status, 200);
+  insertFinalSheet(B);
+  db.tables.employee.find((e) => e.id === B)!.isActive = false; // 최종 제출 뒤 퇴사
+  const sheetsBefore = JSON.stringify(db.tables.perfSheet);
+  sent.length = 0;
+  asCeo();
+  // C 는 빼고 OUT 을 새로 넣는다
+  const r = await putCycle({ draftEnd: "2027-01-08", submitEnd: "2027-01-15", targetEmployeeIds: [A, B, OUT], notify: true });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.notified, 1);
+  assert.equal(JSON.stringify(db.tables.perfSheet), sheetsBefore);
+  // 새 대상자 OUT 은 회차 등록 알림만, 일정 변경은 A 만 (B 퇴사자, C 뺌, OUT 새 대상자)
+  assert.deepEqual(
+    sent.map((n) => [n.title, n.employeeIds]),
+    [
+      ["2026년 4분기 성과 제출 회차가 등록되었습니다", [OUT]],
+      ["2026년 4분기 성과 제출 일정 변경", [A]],
+    ]
+  );
+  assert.equal(sent[1].type, "perf_open");
+  assert.equal(
+    sent[1].body,
+    "제출 일정이 바뀌었습니다. 초안 마감 1월 1일(금) → 1월 8일(금), 최종 마감 1월 8일(금) → 1월 15일(금). 쓰던 내용과 이미 제출한 내용은 그대로 있습니다."
+  );
+  assert.equal(dateToYmdTest(db.tables.perfCycle[0].submitEnd), "2027-01-15");
+});
+
+test("바뀐 일정 알리기 — 날짜가 그대로면 notify=true 여도, notify 가 없음·false·\"true\" 면 보내지 않는다", async () => {
+  asCeo();
+  const same = await putCycle({ draftEnd: "2027-01-01", notify: true });
+  assert.equal(same.status, 200);
+  assert.equal(same.body.notified, null);
+  assert.equal(sent.length, 0);
+  let draftEnd = "2026-12-29";
+  for (const extra of [{}, { notify: false }, { notify: "true" }, { notify: 1 }]) {
+    const r = await putCycle({ draftEnd, ...extra });
+    assert.equal(r.status, 200, JSON.stringify(extra));
+    assert.equal(r.body.notified, null, JSON.stringify(extra));
+    assert.equal(sent.length, 0, JSON.stringify(extra));
+    draftEnd = draftEnd === "2026-12-29" ? "2026-12-30" : "2026-12-29";
+  }
+  // 모두 퇴사했으면 알리려 해도 보낸 사람이 없다 → null
+  for (const e of db.tables.employee) e.isActive = false;
+  const none = await putCycle({ draftEnd: "2026-12-31", notify: true });
+  assert.equal(none.status, 200);
+  assert.equal(none.body.notified, null);
+  assert.equal(sent.length, 0);
+});
+
+test("날짜 검사 안내 — 초안 마감을 최종 마감과 같은 날로 바꾸면 400 과 함께 바꿀 방법을 알려 준다", async () => {
+  asCeo();
+  const r = await putCycle({ draftEnd: "2027-01-08", notify: true });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.error, "초안 마감은 최종 마감보다 빨라야 합니다. 최종 마감 날짜도 함께 바꿔 주세요.");
+  assert.equal(sent.length, 0);
+});
+
 test("이미 최종 제출한 직원이 있으면 초안 마감을 넣을 수 없고 그 이름을 알려 준다", async () => {
   db.tables.perfCycle[0].draftEnd = null;
   as(B);

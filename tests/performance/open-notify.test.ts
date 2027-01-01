@@ -2,7 +2,13 @@
 // DB·서버 전용 모듈 없이 돈다 (lib/performance/open-notify-plan).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { perfOpenMessage, perfScheduleMessage, planPerfOpenRecipients } from "@/lib/performance/open-notify-plan";
+import {
+  cycleDatesChanged,
+  perfOpenMessage,
+  perfScheduleChangeMessage,
+  perfScheduleMessage,
+  planPerfOpenRecipients,
+} from "@/lib/performance/open-notify-plan";
 
 const active = new Set([1, 2, 3, 5]);
 
@@ -85,4 +91,52 @@ test("초안 마감을 처음 넣으면 — 대상자 전원(퇴사자 제외)�
   });
   // 제출 시작 전 — 시작일도
   assert.match(perfScheduleMessage("2026년 4분기", c, "2026-12-20").body, /^제출 시작 12월 25일\(금\), 초안 마감 1월 1일\(금\)/);
+});
+
+// ── 바뀐 일정 알리기 (change) ──
+
+test("일정 변경: 전에도 지금도 대상자인 재직자만 — 새 대상자·뺀 사람·퇴사자 제외", () => {
+  assert.deepEqual(
+    planPerfOpenRecipients({
+      trigger: "change",
+      // 1·2 그대로, 3 퇴사자 아님(active 에 있음)·그대로, 4 퇴사자, 5 새로 추가, 6 뺌
+      targetEmployeeIds: [1, 2, 3, 4, 5],
+      beforeTargetEmployeeIds: [1, 2, 3, 4, 6],
+      activeIds: new Set([1, 2, 3, 5, 6]),
+    }),
+    [1, 2, 3]
+  );
+});
+
+const BEFORE = { submitStart: "2026-12-25", draftEnd: "2027-01-01", submitEnd: "2027-01-08" };
+
+test("일정 변경 문구 — 바뀐 날짜만 제출 시작·초안 마감·최종 마감 순서로", () => {
+  assert.deepEqual(
+    perfScheduleChangeMessage("2026년 4분기", BEFORE, { ...BEFORE, draftEnd: "2027-01-08", submitEnd: "2027-01-15" }),
+    {
+      title: "2026년 4분기 성과 제출 일정 변경",
+      body:
+        "제출 일정이 바뀌었습니다. 초안 마감 1월 1일(금) → 1월 8일(금), 최종 마감 1월 8일(금) → 1월 15일(금). " +
+        "쓰던 내용과 이미 제출한 내용은 그대로 있습니다.",
+    }
+  );
+  assert.equal(
+    perfScheduleChangeMessage("2026년 4분기", BEFORE, { ...BEFORE, submitEnd: "2027-01-15" }).body,
+    "제출 일정이 바뀌었습니다. 최종 마감 1월 8일(금) → 1월 15일(금). 쓰던 내용과 이미 제출한 내용은 그대로 있습니다."
+  );
+  assert.match(
+    perfScheduleChangeMessage("2026년 4분기", BEFORE, { ...BEFORE, submitStart: "2026-12-24", submitEnd: "2027-01-15" }).body,
+    /^제출 일정이 바뀌었습니다\. 제출 시작 12월 25일\(금\) → 12월 24일\(목\), 최종 마감 /
+  );
+});
+
+test("날짜가 바뀌었는지 — 초안 마감 없음(null·\"\")은 같은 값", () => {
+  assert.equal(cycleDatesChanged(BEFORE, { ...BEFORE }), false);
+  assert.equal(cycleDatesChanged(BEFORE, { ...BEFORE, draftEnd: "2026-12-31" }), true);
+  assert.equal(cycleDatesChanged(BEFORE, { ...BEFORE, submitStart: "2026-12-24" }), true);
+  assert.equal(cycleDatesChanged(BEFORE, { ...BEFORE, submitEnd: "2027-01-09" }), true);
+  assert.equal(
+    cycleDatesChanged({ ...BEFORE, draftEnd: null }, { ...BEFORE, draftEnd: "" }),
+    false
+  );
 });

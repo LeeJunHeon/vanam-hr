@@ -22,6 +22,7 @@ import {
   type PreviewCycle,
 } from "@/lib/performance/auto-cycle-plan";
 import type { ReviewerSheetView } from "@/lib/performance/sheet-flow";
+import { cycleDatesChanged, perfScheduleChangeMessage } from "@/lib/performance/open-notify-plan";
 import {
   MY_FEEDBACK_META,
   WEEKDAYS,
@@ -1285,8 +1286,24 @@ function CycleModal({
   // 이미 초안 마감이 있는 회차는 지울 수 없다 (없던 회차에는 넣을 수 있다)
   const draftRequired = !isEdit || !!cycle?.draftEnd;
   const [saving, setSaving] = useState(false);
+  /** 서버가 돌려준 오류만 (날짜 안내는 날짜 칸 바로 아래에) */
   const [error, setError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** 바뀐 일정을 대상자에게 알리기 (기본 켜짐) */
+  const [notifyChange, setNotifyChange] = useState(true);
+
+  // 날짜 안내 — 고치는 즉시 날짜 칸 바로 아래에 보여 주고, 그동안 [저장]을 끈다
+  const dateProblem =
+    !start || !end ? "제출 기간을 입력해 주세요." : checkCycleDates({ submitStart: start, draftEnd, submitEnd: end }, { draftRequired });
+  // 초안 마감이 있는 회차의 설정 창에서만: 제출한 직원이 있어도 날짜를 바꿀 수 있다는 안내, 바뀐 일정 알리기
+  const hasDraftCycle = isEdit && !!cycle?.draftEnd;
+  const beforeDates = isEdit
+    ? { submitStart: cycle!.submitStart, submitEnd: cycle!.submitEnd, draftEnd: cycle!.draftEnd ?? null }
+    : null;
+  const afterDates = { submitStart: start, submitEnd: end, draftEnd: draftEnd || null };
+  const showNotifyBox = hasDraftCycle && !dateProblem && !!beforeDates && cycleDatesChanged(beforeDates, afterDates);
+  const changeMessage =
+    showNotifyBox && beforeDates ? perfScheduleChangeMessage(quarterLabel(year, quarter), beforeDates, afterDates) : null;
 
   // 체크리스트 = 재직자 + (설정 모드) 지금 대상자 중 목록에 없는 사람(퇴사 등)
   const options: EmployeeOption[] = useMemo(() => {
@@ -1308,6 +1325,12 @@ function CycleModal({
           : employees.map((e) => e.id).filter((id) => !defaultExcludeIds.includes(id))
       )
   );
+
+  // 알림 받을 사람 = 지금 대상자 중 체크되어 있고 재직 중인 사람 (서버: 전에도 지금도 대상자인 재직자)
+  const notifyCount = useMemo(() => {
+    const activeIds = new Set(employees.map((e) => e.id));
+    return statusRows.filter((r) => checked.has(r.employeeId) && activeIds.has(r.employeeId)).length;
+  }, [employees, statusRows, checked]);
 
   const canDelete = isEdit && statusRows.every((r) => !r.hasSubmitted);
   const dupQuarter = !isEdit && existingKeys.includes(quarterKey(year, quarter));
@@ -1349,10 +1372,9 @@ function CycleModal({
 
   const save = async () => {
     setError("");
-    if (!start || !end) return setError("제출 기간을 입력해 주세요.");
-    const dateError = checkCycleDates({ submitStart: start, draftEnd, submitEnd: end }, { draftRequired });
-    if (dateError) return setError(dateError);
+    if (dateProblem) return;
     if (checked.size === 0) return setError("대상자를 1명 이상 선택해 주세요.");
+    const notify = showNotifyBox && notifyChange;
     setSaving(true);
     try {
       const body = {
@@ -1360,6 +1382,7 @@ function CycleModal({
         draftEnd: draftEnd || null,
         submitEnd: end,
         targetEmployeeIds: Array.from(checked),
+        ...(isEdit && showNotifyBox ? { notify } : {}),
       };
       const res = await fetch(isEdit ? `/api/performance/cycles/${cycle!.id}` : "/api/performance/cycles", {
         method: isEdit ? "PUT" : "POST",
@@ -1371,7 +1394,15 @@ function CycleModal({
         setError(data.error ?? "저장하지 못했습니다.");
         return;
       }
-      onSaved(isEdit ? cycle!.id : data.id ?? null, isEdit ? "회차 설정을 저장했습니다." : "회차를 만들었습니다.");
+      const notified = typeof data.notified === "number" ? data.notified : 0;
+      const msg = !isEdit
+        ? "회차를 만들었습니다."
+        : !notify
+          ? "회차 설정을 저장했습니다."
+          : notified > 0
+            ? `회차 설정을 저장하고 ${notified}명에게 알렸습니다.`
+            : "회차 설정을 저장했습니다. 알림은 보내지 못했습니다.";
+      onSaved(isEdit ? cycle!.id : data.id ?? null, msg);
     } catch {
       setError("네트워크 오류로 저장하지 못했습니다.");
     } finally {
@@ -1476,12 +1507,30 @@ function CycleModal({
               />
             </div>
           </div>
-          <p className="text-[11px] text-gray-400 -mt-2">
-            제출 시작 ≤ 초안 마감 &lt; 최종 마감
-            {isEdit && !cycle?.draftEnd
-              ? " · 초안 마감을 넣으면 초안 → 검토 의견 → 최종의 3단계가 되고, 대상자에게 일정 안내가 한 번 갑니다. 최종 제출한 직원이 있으면 넣을 수 없습니다."
-              : ""}
-          </p>
+          {dateProblem ? (
+            <p role="alert" className="text-xs text-rose-600 -mt-2">
+              {dateProblem}
+            </p>
+          ) : (
+            <p className="text-[11px] text-gray-400 -mt-2">
+              제출 시작 ≤ 초안 마감 &lt; 최종 마감
+              {isEdit && !cycle?.draftEnd
+                ? " · 초안 마감을 넣으면 초안 → 검토 의견 → 최종의 3단계가 되고, 대상자에게 일정 안내가 한 번 갑니다. 최종 제출한 직원이 있으면 넣을 수 없습니다."
+                : hasDraftCycle
+                  ? " · 이미 제출한 직원이 있어도 날짜를 바꿀 수 있고, 제출한 내용은 그대로 남습니다."
+                  : ""}
+            </p>
+          )}
+          {changeMessage && (
+            <div className="rounded-xl border border-blue-100 bg-blue-50 px-3 py-2.5 space-y-1.5">
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-800 cursor-pointer">
+                <input type="checkbox" checked={notifyChange} onChange={(e) => setNotifyChange(e.target.checked)} />
+                바뀐 일정을 대상자 {notifyCount}명에게 알리기
+              </label>
+              <p className="text-xs text-gray-600">{changeMessage.body}</p>
+              <p className="text-[11px] text-gray-400">마감 직전 안내는 이것과 별개로 새 날짜에 맞춰 자동으로 갑니다.</p>
+            </div>
+          )}
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
@@ -1511,7 +1560,7 @@ function CycleModal({
                   />
                   <span className="text-xs text-gray-400 w-20 truncate">{e.departmentName ?? "-"}</span>
                   <span className="flex-1 text-gray-800">{e.name}</span>
-                  {locked.has(e.id) && <span className="text-[11px] text-gray-400">제출 이력 있음</span>}
+                  {locked.has(e.id) && <span className="text-[11px] text-gray-400">제출함 (빼기 불가)</span>}
                 </label>
               ))}
             </div>
@@ -1559,7 +1608,7 @@ function CycleModal({
           </button>
           <button
             onClick={save}
-            disabled={saving || dupQuarter || !!quarterProblem}
+            disabled={saving || dupQuarter || !!quarterProblem || !!dateProblem}
             className="inline-flex items-center gap-2 bg-blue-600 text-white text-sm font-semibold px-5 py-2.5 rounded-xl hover:bg-blue-700 disabled:opacity-50"
           >
             {saving && <Loader2 size={16} className="animate-spin" />}

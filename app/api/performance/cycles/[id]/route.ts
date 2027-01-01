@@ -4,6 +4,7 @@ import { requireAdmin } from "@/lib/auth-helpers";
 import { checkCycleDates } from "@/lib/performance/rules";
 import { dateToYmd, parseEmployeeIds, ymdToDate } from "@/lib/performance/server";
 import { notifyPerfOpen } from "@/lib/performance/open-notify";
+import { cycleDatesChanged } from "@/lib/performance/open-notify-plan";
 
 export const dynamic = "force-dynamic";
 
@@ -12,10 +13,13 @@ function parseId(raw: string): number | null {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// PUT /api/performance/cycles/[id] — 제출 기간·초안 마감·대상자 변경 { submitStart, draftEnd, submitEnd, targetEmployeeIds }
+// PUT /api/performance/cycles/[id] — 제출 기간·초안 마감·대상자 변경 { submitStart, draftEnd, submitEnd, targetEmployeeIds, notify? }
 // 초안 마감이 있는 회차에서 지울 수 없다. 없던 회차에 넣는 것은 최종 제출한 직원이 없을 때만 — 처음 넣으면
 // 재직 중인 대상자 전원에게 "제출 일정 안내"(perf_open) 1회. 초안 마감을 바꾸면 초안·의견 마감 안내를,
 // 최종 마감을 바꾸면 최종 마감 안내를 다시 보낼 수 있게 되돌린다.
+// 날짜는 제출한 직원이 있어도 바꿀 수 있다 (성과표는 그대로). notify === true 이고 세 날짜 중 하나라도 바뀌었으면
+// 저장 뒤 전에도 지금도 대상자이며 재직 중인 사람에게 "제출 일정 변경"(perf_open) 1회 — 응답 notified: 보낸 사람 수
+// (보내지 않았으면 null). notify 가 없거나 true 가 아니면 날짜 변경 알림은 보내지 않는다 (예전 화면 호환).
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -96,6 +100,16 @@ export async function PUT(
       }
     }
 
+    const beforeDates = {
+      submitStart: dateToYmd(cycle.submitStart),
+      submitEnd: dateToYmd(cycle.submitEnd),
+      draftEnd: cycle.draftEnd ? dateToYmd(cycle.draftEnd) : null,
+    };
+    const datesChanged = cycleDatesChanged(beforeDates, {
+      submitStart,
+      submitEnd,
+      draftEnd: typeof draftEnd === "string" ? draftEnd : null,
+    });
     const draftChanged = (cycle.draftEnd ? dateToYmd(cycle.draftEnd) : null) !== draftEnd;
     const finalChanged = dateToYmd(cycle.submitEnd) !== submitEnd;
     await prisma.perfCycle.update({
@@ -113,9 +127,17 @@ export async function PUT(
     });
     // 초안 마감을 처음 넣었으면 대상자 전원에게 제출 일정 안내 1회, 아니면 새로 추가된 대상자에게만 회차 등록 알림 1회
     // — 그 밖에 날짜만 바뀌면 보내지 않는다 (실패해도 수정은 성공 — 로그만)
+    let notified: number | null = null;
     if (addingDraft) await notifyPerfOpen(id, "schedule");
-    else await notifyPerfOpen(id, "update", cycle.targetEmployeeIds);
-    return NextResponse.json({ ok: true });
+    else {
+      await notifyPerfOpen(id, "update", cycle.targetEmployeeIds);
+      // 관리자가 바뀐 일정을 알리기로 했을 때만 (초안 마감을 처음 넣을 때는 위의 일정 안내가 대신한다)
+      if (body?.notify === true && datesChanged) {
+        const n = await notifyPerfOpen(id, "change", cycle.targetEmployeeIds, beforeDates);
+        notified = n > 0 ? n : null;
+      }
+    }
+    return NextResponse.json({ ok: true, notified });
   } catch (error) {
     console.error("PUT /api/performance/cycles/[id] error:", error);
     return NextResponse.json({ error: "회차 수정 실패" }, { status: 500 });
